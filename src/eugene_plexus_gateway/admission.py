@@ -65,6 +65,41 @@ class AdmissionFailure(Exception):
 INSUFFICIENT_QUOTA = "insufficient_quota"
 
 
+_ROW_40_FIELDS = frozenset({"price", "usage"})
+
+
+def _is_unknown_row40_field(response: httpx.Response) -> bool:
+    """True only when a 422 reports Pydantic `extra_forbidden` exclusively on
+    row 40's `price` or `usage` fields (directly or wrapped by an agent).
+
+    Any other 422 (malformed request, model validation error, custom detail)
+    must not latch `ClientKeyGuard.plain = True`, which would otherwise disable
+    row 40 usage counting and money-allowance checks for every key on this
+    gateway for `PLAIN_SECONDS`.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        detail = detail.get("detail")
+    if not isinstance(detail, list) or not detail:
+        return False
+    for item in detail:
+        if not isinstance(item, dict) or item.get("type") != "extra_forbidden":
+            return False
+        loc = item.get("loc")
+        if not isinstance(loc, list) or not loc:
+            return False
+        field = loc[1] if loc[0] == "body" and len(loc) >= 2 else loc[0]
+        if field not in _ROW_40_FIELDS:
+            return False
+    return True
+
+
 def _said(response: httpx.Response) -> str | None:
     """The authority's own sentence in a refusal, directly or as an agent
     passed it on (`{"detail": {"detail": ...}}`)."""
@@ -512,9 +547,10 @@ class ClientRequest:
             extra = self._row_40(action)
             async with asyncio.timeout(timeout):
                 response = await self.guard.admission({**body, **extra})
-                if response.status_code == 422 and extra:
-                    # A root or agent before row 40 refuses the new fields: ask again
-                    # without them, and stop sending them for a while.
+                if response.status_code == 422 and extra and _is_unknown_row40_field(response):
+                    # A root or agent before row 40 refuses the new fields with
+                    # `extra_forbidden`: ask again without them, and stop sending
+                    # them for a while. Any other 422 propagates as a refusal.
                     self.guard.plain = True
                     response = await self.guard.admission(body)
             if response.status_code == 429 and response.headers.get(REASON_HEADER) == "allowance":

@@ -29,7 +29,8 @@ CLOCK_TOLERANCE_SECONDS = 5.0
 # stream of unknown keys cannot turn into a stream of reads.
 MISS_REFRESH_SECONDS = 1.0
 #: Row 40: after a root or agent before row 40 refused an admission's price
-#: hint or usage (422), how long they are left out before they are tried again.
+#: hint or usage with 422 `extra_forbidden`, how long they are left out before
+#: they are tried again.
 PLAIN_SECONDS = 300.0
 type Decision = Literal["allowed", "revoked", "replaced", "unregistered", "unavailable"]
 
@@ -80,8 +81,9 @@ class ClientKeyGuard:
     @property
     def plain(self) -> bool:
         """Whether admissions leave out row 40's fields: the authority refused
-        them within `PLAIN_SECONDS`. Its usage is then not counted, and it
-        enforces no allowance, which it does not know."""
+        `price` or `usage` with 422 `extra_forbidden` within `PLAIN_SECONDS`.
+        Its usage is then not counted, and it enforces no allowance, which it
+        does not know."""
         return time.perf_counter() < self._plain_until
 
     @plain.setter

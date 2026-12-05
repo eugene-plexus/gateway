@@ -114,29 +114,184 @@ def test_a_spent_allowance_is_openais_insufficient_quota(setup, via_agent, path,
 
 
 class Older(Authority):
-    """A root before row 40: its contract refuses the new fields."""
+    """A root before row 40: its contract refuses the new fields with Pydantic's
+    `extra_forbidden` 422 (directly, or wrapped by an agent)."""
+
+    def __init__(self, *, via_agent: bool = False):
+        super().__init__()
+        self.via_agent = via_agent
 
     def _handle(self, request):
         if request.url.path.endswith("/admission"):
             payload = json.loads(request.content)
-            if "price" in payload or "usage" in payload:
+            extra_fields = [f for f in ("price", "usage") if f in payload]
+            if extra_fields:
                 self.calls.append({**payload, "refused": True})
-                return httpx.Response(422, json={"detail": "extra fields not permitted"})
+                errors = [
+                    {
+                        "type": "extra_forbidden",
+                        "loc": ["body", field],
+                        "msg": "Extra inputs are not permitted",
+                    }
+                    for field in extra_fields
+                ]
+                said = {"detail": errors}
+                return httpx.Response(422, json={"detail": said} if self.via_agent else said)
         return super()._handle(request)
 
 
-def test_an_older_root_is_asked_again_without_the_new_fields(setup):
+@pytest.mark.parametrize("via_agent", [False, True])
+def test_an_older_root_is_asked_again_without_the_new_fields(setup, via_agent):
     app, _, allowed, _, headers, _ = setup
-    older = Older()
-    app.state.client_key_guard = older.as_guard(ttl_seconds=0)
+    older = Older(via_agent=via_agent)
+    guard = older.as_guard(ttl_seconds=0)
+    app.state.client_key_guard = guard
     allowed.usage = Usage(promptTokens=7, completionTokens=3, totalTokens=10)
     with TestClient(app) as c:
         for _ in range(2):
             answer = c.post("/v1/chat/completions", json=body("allowed"), headers=headers)
             assert answer.status_code == 200, answer.text
+    assert guard.plain is True
     refused = [call for call in older.calls if call.get("refused")]
     assert [call["action"] for call in refused] == ["acquire"], "asked once, then left out"
     assert [c["action"] for c in older.calls if not c.get("refused")].count("release") == 2
+
+
+class OlderReleaseOnly(Authority):
+    """An authority that only rejects `usage` on release with `extra_forbidden`."""
+
+    def _handle(self, request):
+        if request.url.path.endswith("/admission"):
+            payload = json.loads(request.content)
+            if "usage" in payload:
+                self.calls.append({**payload, "refused": True})
+                return httpx.Response(
+                    422,
+                    json={
+                        "detail": [
+                            {
+                                "type": "extra_forbidden",
+                                "loc": ["body", "usage"],
+                                "msg": "Extra inputs are not permitted",
+                            }
+                        ]
+                    },
+                )
+        return super()._handle(request)
+
+
+def test_extra_forbidden_on_usage_activates_legacy_fallback(setup):
+    app, _, allowed, _, headers, _ = setup
+    older = OlderReleaseOnly()
+    guard = older.as_guard(ttl_seconds=0)
+    app.state.client_key_guard = guard
+    allowed.usage = Usage(promptTokens=7, completionTokens=3, totalTokens=10)
+    with TestClient(app) as c:
+        answer = c.post("/v1/chat/completions", json=body("allowed"), headers=headers)
+        assert answer.status_code == 200, answer.text
+    assert guard.plain is True
+    refused = [call for call in older.calls if call.get("refused")]
+    assert [call["action"] for call in refused] == ["release"]
+    assert [c["action"] for c in older.calls if not c.get("refused")].count("release") == 1
+
+
+class RejectOnceWith422(Authority):
+    """Returns a non-Row-40 422 on the first `acquire`, then answers normally."""
+
+    def __init__(self, response: httpx.Response):
+        super().__init__()
+        self._first = response
+        self._fired = False
+
+    def _handle(self, request):
+        if request.url.path.endswith("/admission"):
+            payload = json.loads(request.content)
+            if payload["action"] == "acquire" and not self._fired:
+                self._fired = True
+                self.calls.append({**payload, "refused": True})
+                return self._first
+        return super()._handle(request)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(
+            422,
+            json={
+                "detail": [
+                    {
+                        "type": "string_too_long",
+                        "loc": ["body", "model"],
+                        "msg": "String should have at most 128 characters",
+                    }
+                ]
+            },
+        ),
+        httpx.Response(
+            422,
+            json={
+                "detail": [
+                    {
+                        "type": "extra_forbidden",
+                        "loc": ["body", "model"],
+                        "msg": "Extra inputs are not permitted",
+                    }
+                ]
+            },
+        ),
+        httpx.Response(
+            422,
+            json={
+                "detail": [
+                    {
+                        "type": "extra_forbidden",
+                        "loc": ["body", "price"],
+                        "msg": "Extra inputs are not permitted",
+                    },
+                    {
+                        "type": "string_too_long",
+                        "loc": ["body", "model"],
+                        "msg": "String should have at most 128 characters",
+                    },
+                ]
+            },
+        ),
+        httpx.Response(422, json={"detail": "extra fields not permitted"}),
+        httpx.Response(422, json={"detail": "malformed request"}),
+        httpx.Response(422, content=b"not json"),
+    ],
+    ids=[
+        "model-validation-error",
+        "extra-forbidden-other-field",
+        "mixed-price-and-model-error",
+        "custom-string-extra-detail",
+        "custom-string-detail",
+        "non-json-422",
+    ],
+)
+def test_unrelated_422_does_not_latch_plain_or_bypass_usage_counting(setup, response):
+    """TD-3a: an unrelated 422 must propagate as a refusal and leave `guard.plain`
+    False so subsequent requests still report `price` and `usage`."""
+    app, _, allowed, _, headers, _ = setup
+    authority = RejectOnceWith422(response)
+    guard = authority.as_guard(ttl_seconds=0)
+    app.state.client_key_guard = guard
+    allowed.usage = Usage(promptTokens=7, completionTokens=3, totalTokens=10)
+    with TestClient(app) as c:
+        first = c.post("/v1/chat/completions", json=body("allowed"), headers=headers)
+        assert first.status_code == 503, first.text
+        assert "answered 422" in first.json()["error"]["message"]
+        assert guard.plain is False
+        assert not allowed.calls, "refused request must not reach the backend"
+
+        second = c.post("/v1/chat/completions", json=body("allowed"), headers=headers)
+        assert second.status_code == 200, second.text
+    assert guard.plain is False
+    acquires = [c for c in authority.calls if c["action"] == "acquire" and not c.get("refused")]
+    releases = [c for c in authority.calls if c["action"] == "release" and not c.get("refused")]
+    assert len(acquires) == 1 and "price" in acquires[0]
+    assert len(releases) == 1 and "usage" in releases[0]
 
 
 def test_a_served_name_the_gateway_does_not_route_takes_the_asked_models_hint(setup):
