@@ -10,10 +10,13 @@
       "sha256": "291d6e51414837e02dc776428d9952f1b181440c7f3b2a20ce88f0f6fcdbeb53"
     },
     "src/eugene_plexus_gateway/_http.py": {
-      "sha256": "e7c8ac16b56dfdc312da5712a106dd322c3b51d7151619064344e6c7362b46a9"
+      "sha256": "e011d3a7a83b7e39d9cf1a4dd53394f8d6f24d6e71cb3aa9f79e995ca691bee6"
+    },
+    "src/eugene_plexus_gateway/_machine_transport.py": {
+      "sha256": "de0bf6c1063a6aecd87ecccafe940c6db46673ce45a4a0dbd8748fa7ae0f17c6"
     },
     "src/eugene_plexus_gateway/body_limit.py": {
-      "sha256": "99f1503ae159cc1e138ea51cd54c55b5231a179758fe1a86099b2c798edc408c"
+      "sha256": "1d44d9e96ce35bdf23bc5b76b20bb299b1a2fc8b32a8acda3b6a315864dd5226"
     },
     "src/eugene_plexus_gateway/tokens.py": {
       "sha256": "c1c7a12c5f53e80634105526dbca1ecdca7472922d8d24328020e5482c3796ff"
