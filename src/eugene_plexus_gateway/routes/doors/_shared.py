@@ -397,13 +397,23 @@ class _Failure:
             return self.message
         return anthropic.prompt_too_long(self.prompt_tokens, self.context_tokens, self.message)
 
+    def openai_error_code(self) -> str | None:
+        code = self.refusal or self.error_code
+        if (
+            code is None
+            and self.error_type != responses.OVERLOADED
+            and responses.is_context_overflow(self.message)
+        ):
+            return "context_length_exceeded"
+        return code
+
     def as_openai(self) -> JSONResponse:
         response = _error(
             code=self.code,
             message=self.message,
             error_type=self.error_type,
             param=self.param,
-            error_code=self.refusal or self.error_code,
+            error_code=self.openai_error_code(),
         )
         return self._named(response)
 
@@ -1174,6 +1184,7 @@ def _driver_failure_status(e: DriverError) -> _Failure:
             context_overflow=overflow,
             prompt_tokens=prompt_tokens,
             context_tokens=context_tokens,
+            error_code="context_length_exceeded" if overflow else None,
         )
     return _Failure(
         code=502,
