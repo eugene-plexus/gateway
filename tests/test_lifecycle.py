@@ -467,3 +467,166 @@ async def test_a_status_this_build_has_never_heard_of_is_carried_through(
     result = await manager.wake(resolution)
     assert result.ok is False
     assert "asked to be started on demand" in result.message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("node", "expected_where"),
+    [("workstation", "workstation"), (None, "this machine")],
+)
+async def test_a_paused_model_without_start_on_demand_names_the_pause_in_its_503(
+    settings: Settings,
+    node: str | None,
+    expected_where: str,
+) -> None:
+    """gateway#21: a stopped runtime whose stopReason is `paused` names the
+    pause and how to resume it even when it did not opt in to startOnDemand."""
+    driver = FakeDriverClient(
+        name="qwen3-a-driver", base_url="http://a", model_id=LOCAL, runtime="qwen3-a", node=node
+    )
+    facts = [
+        runtime_facts(
+            "qwen3-a",
+            alias=LOCAL,
+            status="stopped",
+            node=node,
+            start_on_demand=False,
+            stop_reason="paused",
+        )
+    ]
+    paused_agent = FakeAgent(
+        {
+            "qwen3-a": _runtime(
+                "qwen3-a", LOCAL, status="stopped", stopReason="paused", startOnDemand=False
+            )
+        }
+    )
+    paused_table = make_routing_table(driver, runtimes=facts, agent_url="http://agent")
+    client = AgentLifecycleClient(None)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(paused_agent.handler))
+    paused_manager = LifecycleManager(
+        paused_table,
+        client=client,
+        swap_wait_seconds=lambda: 5.0,
+        idle_check_seconds=lambda: 60.0,
+        poll_seconds=0.01,
+    )
+    app = create_app(settings=settings)
+    app.state.routing = paused_table
+    app.state.lifecycle = paused_manager
+    with TestClient(app) as c:
+        response = c.post(
+            "/v1/chat/completions",
+            json={"model": LOCAL, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503, response.text
+    message = response.json()["error"]["message"]
+    assert f"Models on {expected_where} are paused. Resume them in Eugene's console." in message
+    assert ".." not in message
+    assert paused_agent.calls == []
+
+
+@pytest.mark.anyio
+async def test_mixed_stop_reasons_do_not_claim_every_runtime_is_paused(
+    settings: Settings, agent: FakeAgent, table: RoutingTable, manager: LifecycleManager
+) -> None:
+    """gateway#21: when only one of two stopped runtimes is paused and the
+    other was stopped for another reason, _not_ready keeps the wake detail."""
+    agent.runtimes["qwen3-a"]["status"] = "stopped"
+    agent.runtimes["qwen3-a"]["stopReason"] = "paused"
+    agent.runtimes["qwen3-a"]["startOnDemand"] = False
+    agent.runtimes["qwen3-b"]["status"] = "stopped"
+    agent.runtimes["qwen3-b"]["stopReason"] = "operator"
+    agent.runtimes["qwen3-b"]["startOnDemand"] = False
+    await table.refresh()
+
+    app = create_app(settings=settings)
+    app.state.routing = table
+    app.state.lifecycle = manager
+    with TestClient(app) as c:
+        response = c.post(
+            "/v1/chat/completions",
+            json={"model": LOCAL, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503, response.text
+    message = response.json()["error"]["message"]
+    assert "asked to be started on demand" in message
+    assert "are paused" not in message
+
+
+@pytest.mark.anyio
+async def test_paused_start_on_demand_runtime_keeps_the_agents_409_sentence(
+    settings: Settings,
+) -> None:
+    """gateway#21: when startOnDemand is on, the agent's 409 carries the
+    specific pause sentence (including tray icon) and _not_ready keeps it."""
+    tray_sentence = (
+        "Models on workstation are paused from its tray icon. "
+        "Resume them there or in Eugene's console."
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/start"):
+            return httpx.Response(409, json={"detail": tray_sentence})
+        return httpx.Response(404)
+
+    driver = FakeDriverClient(
+        name="qwen3-a-driver",
+        base_url="http://a",
+        model_id=LOCAL,
+        runtime="qwen3-a",
+        node="workstation",
+    )
+    facts = [
+        runtime_facts(
+            "qwen3-a",
+            alias=LOCAL,
+            status="stopped",
+            node="workstation",
+            start_on_demand=True,
+            stop_reason="paused",
+        )
+    ]
+    paused_table = make_routing_table(driver, runtimes=facts, agent_url="http://agent")
+    client = AgentLifecycleClient(None)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    paused_manager = LifecycleManager(
+        paused_table,
+        client=client,
+        swap_wait_seconds=lambda: 5.0,
+        idle_check_seconds=lambda: 60.0,
+        poll_seconds=0.01,
+    )
+    app = create_app(settings=settings)
+    app.state.routing = paused_table
+    app.state.lifecycle = paused_manager
+    with TestClient(app) as c:
+        response = c.post(
+            "/v1/chat/completions",
+            json={"model": LOCAL, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503, response.text
+    assert tray_sentence in response.json()["error"]["message"]
+
+
+def test_not_ready_without_wake_names_all_paused_nodes() -> None:
+    """Doors that do not wake (embeddings, rerank, media) pass wake=None to
+    _not_ready and still name the paused machines."""
+    from eugene_plexus_gateway.routes.doors._shared import _not_ready
+
+    drivers_list = [
+        FakeDriverClient(
+            name="emb-b", base_url="http://b", model_id=LOCAL, runtime="emb", node="beta"
+        ),
+        FakeDriverClient(
+            name="emb-a", base_url="http://a", model_id=LOCAL, runtime="emb", node="alpha"
+        ),
+    ]
+    facts = [
+        runtime_facts("emb", alias=LOCAL, status="stopped", node="beta", stop_reason="paused"),
+        runtime_facts("emb", alias=LOCAL, status="stopped", node="alpha", stop_reason="paused"),
+    ]
+    paused_table = make_routing_table(*drivers_list, runtimes=facts, agent_url="http://agent")
+    failure = _not_ready(paused_table.resolve(LOCAL), None)
+    assert failure.code == 503
+    assert "Models on alpha, beta are paused. Resume them in Eugene's console." in failure.message

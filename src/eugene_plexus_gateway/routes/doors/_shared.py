@@ -745,6 +745,20 @@ def _still_starting(request: Request, facts: Any) -> _Failure:
     )
 
 
+def _paused_detail(resolution: Resolution) -> str | None:
+    """When every stopped runtime serving this model reports `stopReason:
+    paused`, name the pause and how to resume it (gateway#21)."""
+    stopped = [
+        b.runtime
+        for b in resolution.backends()
+        if b.runtime is not None and b.runtime.status == "stopped"
+    ]
+    if not stopped or not all(r.stop_reason == "paused" for r in stopped):
+        return None
+    nodes = sorted({r.node or "this machine" for r in stopped})
+    return f"Models on {', '.join(nodes)} are paused. Resume them in Eugene's console."
+
+
 def _not_ready(resolution: Resolution, wake: WakeResult | None) -> _Failure:
     """503: something serves this model and none of it can take a request
     right now. Retryable, so deliberately not a 502."""
@@ -755,7 +769,12 @@ def _not_ready(resolution: Resolution, wake: WakeResult | None) -> _Failure:
             if b.runtime is not None and b.runtime.status
         }
     )
-    detail = wake.message if wake is not None else "; ".join(states) or "no backend is ready"
+    paused = _paused_detail(resolution) if wake is None or wake.runtime is None else None
+    detail = (
+        paused
+        if paused is not None
+        else (wake.message if wake is not None else "; ".join(states) or "no backend is ready")
+    )
     return _Failure(
         code=503,
         message=(
