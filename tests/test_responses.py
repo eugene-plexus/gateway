@@ -1148,3 +1148,84 @@ def test_a_deadline_that_fires_mid_stream_is_response_failed(
     assert name == "response.failed"
     assert data["response"]["error"]["code"] == "invalid_prompt"
     assert "deadline" in data["response"]["error"]["message"]
+
+
+def _chat_sse_frames(text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if line.startswith("data: "):
+            payload = line[6:].strip()
+            if payload and payload != "[DONE]":
+                out.append(json.loads(payload))
+    return out
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Context size has been exceeded",
+        'openai_compat_http returned 400: {"error":{"type":"exceed_context_size_error",'
+        '"message":"request (9540 tokens) exceeds the available context size (9000 tokens)"}}',
+        "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",
+    ],
+)
+def test_chat_door_context_overflow_sets_context_length_exceeded_code(
+    settings: Settings, detail: str
+) -> None:
+    """gateway#18: /v1/chat/completions sets OpenAI's machine-readable
+    `error.code == 'context_length_exceeded'` on both non-streamed 400 bodies
+    and streamed SSE error frames."""
+    fake = driver()
+    fake.generate_error = _driver_error(400, detail)
+    fake.stream_error_after = 0
+    fake.stream_error = _driver_error(400, detail)
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+    with serve(settings, fake) as client:
+        r = client.post("/v1/chat/completions", json={**body, "stream": False})
+        s = client.post("/v1/chat/completions", json={**body, "stream": True})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == "context_length_exceeded"
+    assert s.status_code == 200, s.text
+    frames = _chat_sse_frames(s.text)
+    assert frames and frames[-1]["error"]["code"] == "context_length_exceeded"
+
+
+def test_chat_door_ordinary_400_and_capacity_refusal_never_set_context_length_exceeded(
+    settings: Settings,
+) -> None:
+    """gateway#18: a non-overflow 400 has code=None, and a CB3 capacity
+    refusal keeps 503 with no `context_length_exceeded` (streamed or not)."""
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+
+    ordinary = driver()
+    ordinary.generate_error = _driver_error(400, "invalid temperature")
+    with serve(settings, ordinary) as client:
+        r_ord = client.post("/v1/chat/completions", json={**body, "stream": False})
+    assert r_ord.status_code == 400
+    assert r_ord.json()["error"]["code"] is None
+
+    full = driver()
+    full.generate_error = _pool_full()
+    full.stream_error_after = 0
+    full.stream_error = _pool_full()
+    with serve(settings, full) as client:
+        r_full = client.post("/v1/chat/completions", json={**body, "stream": False})
+        s_full = client.post("/v1/chat/completions", json={**body, "stream": True})
+    assert r_full.status_code == 503
+    assert r_full.json()["error"].get("code") != "context_length_exceeded"
+    frames = _chat_sse_frames(s_full.text)
+    assert frames and frames[-1]["error"].get("code") != "context_length_exceeded"
+
+
+def test_completions_door_stream_context_overflow_sets_code(settings: Settings) -> None:
+    """gateway#18: streamed /v1/completions also carries
+    `context_length_exceeded` on an overflow frame."""
+    fake = driver()
+    fake.surfaces = ("chat", "completion")
+    fake.stream_error_after = 0
+    fake.stream_error = _driver_error(400, "Context size has been exceeded")
+    with serve(settings, fake) as client:
+        s = client.post("/v1/completions", json={"model": MODEL, "prompt": "hi", "stream": True})
+    assert s.status_code == 200, s.text
+    frames = _chat_sse_frames(s.text)
+    assert frames and frames[-1]["error"]["code"] == "context_length_exceeded"

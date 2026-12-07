@@ -68,6 +68,15 @@ from ._shared import (
 router = APIRouter(tags=["inference"])
 
 
+def _stream_error_code(e: Exception) -> str | None:
+    """Machine-readable `error.code` for an SSE error frame on the OpenAI doors (gateway#18)."""
+    if isinstance(e, RepetitionStopped):
+        return "repetition_detected"
+    if isinstance(e, DriverError):
+        return _driver_failure(e).openai_error_code()
+    return None
+
+
 @router.post(
     "/v1/chat/completions", dependencies=_auth, openapi_extra=chat_contract.request_body_schema()
 )
@@ -424,7 +433,7 @@ async def _stream_text_completion(
                         if isinstance(e, RepetitionStopped)
                         else "upstream_error",
                         "param": None,
-                        "code": "repetition_detected" if isinstance(e, RepetitionStopped) else None,
+                        "code": _stream_error_code(e),
                     },
                 }
             )
@@ -976,9 +985,7 @@ async def _stream_completion(
                             if isinstance(e, RepetitionStopped)
                             else "upstream_error",
                             "param": None,
-                            "code": "repetition_detected"
-                            if isinstance(e, RepetitionStopped)
-                            else None,
+                            "code": _stream_error_code(e),
                         },
                     }
                 )
