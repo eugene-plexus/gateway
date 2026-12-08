@@ -13,7 +13,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from ... import admission, anthropic, chat_contract, image_doors, video_doors
+from ... import admission, anthropic, chat_contract, fair_queue, image_doors, video_doors
 from ..._generated.driver_models import (
     ImagePartial,
     ImageRequest,
@@ -29,12 +29,16 @@ from ..._generated.driver_models import TimestampGranularity as DriverTimestampG
 from ..._generated.models import SpeechFormat
 from ...disconnect import ClientGone, serve_while_connected
 from ...driver_client import DriverClient, DriverError, TieredClient, VideoJobs
+from ...lifecycle import WakeResult
 from ...metrics import AttemptRow
-from ...routing import RoutingTable, collect_attempts
+from ...routing import COMING_UP, Resolution, RoutingTable, collect_attempts
 from ._shared import (
     _auth,
+    _await_starting,
     _driver_failure,
     _error,
+    _Failure,
+    _lifecycle,
     _metrics,
     _no_door_yet,
     _no_such_model,
@@ -43,6 +47,7 @@ from ._shared import (
     _Recording,
     _routing,
     _routing_info,
+    _still_starting,
     _store,
     _timeout_seconds,
     _wrong_first_target,
@@ -588,9 +593,16 @@ async def _serve_images(request: Request, ask: image_doors.ImageAsk) -> Any:
     if client is None and await table.refresh_if_stale():
         resolution = await admission.permitted(table.resolve(ask.model))
         client = table.pick_image(resolution, ask)
+    wake: WakeResult | None = None
     if client is None:
-        # No wake, as for embeddings, speech and transcription.
-        return _not_ready(resolution, None).as_openai()
+        # Row 67a: a local image model sleeps like a chat model (it holds
+        # gigabytes of VRAM), so the images doors wake it the same way.
+        woken = await _wake_for_images(request, table, ask, resolution)
+        if isinstance(woken, _Failure):
+            return woken.as_openai()
+        client, wake, resolution = woken
+    if client is None:
+        return _not_ready(resolution, wake).as_openai()
     if isinstance(client, TieredClient):
         client.authorize_attempt = admission.before_attempt
 
@@ -640,10 +652,64 @@ async def _serve_images(request: Request, ask: image_doors.ImageAsk) -> Any:
                 error_type="upstream_error",
             )
         record(result)
-    routing = _routing_info(client, table, ask.model, rec.started)
+    routing = _routing_info(
+        client,
+        table,
+        ask.model,
+        rec.started,
+        waited_ms=wake.waited_ms if wake is not None and wake.ok else 0,
+        swapped_in=wake is not None and wake.ok,
+    )
     return JSONResponse(
         image_doors.images_body(result, routing=routing.model_dump(mode="json", exclude_none=True))
     )
+
+
+async def _wake_for_images(
+    request: Request,
+    table: RoutingTable,
+    ask: image_doors.ImageAsk,
+    resolution: Resolution,
+) -> tuple[TieredClient | None, WakeResult | None, Resolution] | _Failure:
+    """Start a `startOnDemand` runtime for an images request, as the chat
+    doors do: only on the key's turn (row 11), one shared wait for a runtime
+    that is already starting, and a 503 naming it if it is still starting."""
+
+    async def resolve() -> Resolution:
+        resolved: Resolution = await admission.permitted(table.resolve(ask.model))
+        return resolved
+
+    lifecycle = _lifecycle(request)
+    if lifecycle is None:
+        return None, None, resolution
+    client: TieredClient | None = None
+    wake: WakeResult | None = None
+    if resolution.startable():
+        try:
+            await admission.take_turn(fair_queue.of(table), model=ask.model)
+        except fair_queue.Waited as timed_out:
+            raise admission.refused(timed_out.refusal) from None
+        resolution = await resolve()
+        client = table.pick_image(resolution, ask)
+    if client is None:
+        wake = await lifecycle.wake(resolution)
+        if wake.ok:
+            resolution = await resolve()
+            client = table.pick_image(resolution, ask)
+        elif not resolution.startable() and (coming := resolution.waking()):
+            status, waited = await _await_starting(request, table, coming[0])
+            resolution = await resolve()
+            client = table.pick_image(resolution, ask)
+            if client is not None:
+                wake = WakeResult(
+                    ok=True,
+                    runtime=coming[0].name,
+                    waited_ms=waited,
+                    message=f"runtime {coming[0].name!r} was starting; waited for it",
+                )
+            elif status in COMING_UP:
+                return _still_starting(request, coming[0])
+    return client, wake, resolution
 
 
 async def _stream_images(

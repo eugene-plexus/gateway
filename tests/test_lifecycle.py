@@ -630,3 +630,52 @@ def test_not_ready_without_wake_names_all_paused_nodes() -> None:
     failure = _not_ready(paused_table.resolve(LOCAL), None)
     assert failure.code == 503
     assert "Models on alpha, beta are paused. Resume them in Eugene's console." in failure.message
+
+
+@pytest.mark.anyio
+async def test_an_images_request_for_a_sleeping_image_model_wakes_it_and_is_served(
+    settings: Settings,
+) -> None:
+    """Row 67a: a local image model (stable-diffusion.cpp) sleeps like a chat
+    model, so the images door wakes a `startOnDemand` runtime too, instead of
+    answering 503 as the speech and embedding doors do."""
+    from .test_image_doors import Painter
+
+    sd = FakeAgent(
+        {
+            "sd": _runtime(
+                "sd", "sd-turbo", status="stopped", stopReason="idle", startOnDemand=True
+            ),
+        }
+    )
+    sd.start_becomes_ready_after = 2
+    painter = Painter(name="sd-driver", base_url="http://sd", model_id="sd-turbo", runtime="sd")
+    image_table = make_routing_table(painter, runtimes=_facts_from(sd), agent_url="http://agent")
+
+    async def refresh() -> None:
+        install_snapshot(image_table, painter, runtimes=_facts_from(sd))
+
+    image_table.refresh = refresh  # type: ignore[method-assign]
+    client = AgentLifecycleClient(None)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(sd.handler))
+    lifecycle = LifecycleManager(
+        image_table,
+        client=client,
+        swap_wait_seconds=lambda: 5.0,
+        idle_check_seconds=lambda: 15.0,
+        poll_seconds=0.01,
+    )
+
+    app = create_app(settings=settings)
+    app.state.routing = image_table
+    app.state.lifecycle = lifecycle
+    with TestClient(app) as c:
+        response = c.post(
+            "/v1/images/generations", json={"model": "sd-turbo", "prompt": "a blue square"}
+        )
+    assert response.status_code == 200, response.text
+    assert [call for call in sd.calls if call[0] == "start"] == [("start", "sd", None)]
+    assert len(painter.asked) == 1
+    info = response.json()["x_eugene_plexus"]
+    assert info["swapped_in"] is True
+    assert info["runtime"] == "sd"

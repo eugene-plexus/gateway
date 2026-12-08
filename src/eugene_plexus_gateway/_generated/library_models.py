@@ -494,6 +494,17 @@ class EngineKind(StrEnum):
     posture Eugene wants: the gateway is the authenticated front
     door.
 
+    `sd_cpp` ("stable-diffusion.cpp", row 67a) drives upstream
+    `sd-server` and loads image models: a GGUF or a single-file
+    safetensors whose task is `image_generation`, with its companion
+    files (VAE, text encoders) named one by one on the command line
+    (`RuntimeSpec.slots`) and LoRAs applied per request
+    (`RuntimeSpec.loras`). Like vLLM it loads before it binds its
+    port, so alive-and-refusing is `loading`. It runs one generation
+    at a time. Eugene never points it at a Library folder to scan
+    (`--model-dir`) and never lets it download (`--autodl`): the
+    Library is the home of every model file.
+
     `llama_cpp` drives upstream `llama-server` and loads GGUF.
     `vllm` drives upstream `vllm serve` and loads safetensors.
     `mlx` drives upstream `mlx_lm.server` and loads MLX-format
@@ -533,6 +544,7 @@ class EngineKind(StrEnum):
     mlx = 'mlx'
     kev = 'kev'
     strata = 'strata'
+    sd_cpp = 'sd_cpp'
 
 
 class ModelFormat(StrEnum):
@@ -585,6 +597,47 @@ class ModelFormat(StrEnum):
     safetensors = 'safetensors'
     kev_checkpoint = 'kev_checkpoint'
     prepared = 'prepared'
+
+
+class ModelTask(StrEnum):
+    """
+    What a model does, for eligibility (row 67a). A model meets an
+    engine's requirement only when the tasks agree, so vLLM does not
+    claim a diffusion safetensors and llama.cpp does not claim a
+    diffusion GGUF. Absent means `text`, on a model, a candidate and a
+    requirement alike, so every model and engine from before row 67a
+    keeps its answer. Room is left for `text_to_speech` and
+    `speech_to_text` (row 67b).
+
+    * `text` — a language model: chat, completion, embeddings,
+      reranking, decisions.
+    * `image_generation` — a diffusion model that makes images from a
+      prompt (and edits them, where its engine says so).
+
+    """
+
+    text = 'text'
+    image_generation = 'image_generation'
+
+
+class LoraStackEntry(BaseModel):
+    """
+    One LoRA in an ordered stack (row 67a, Troy 2026-12-08: several at
+    once, each with its own weight). The same shape on a profile
+    (`ModelProfileSpec.loras`) and a runtime (`RuntimeSpec.loras`), so
+    composing one into the other is a copy.
+
+    """
+
+    path: str = Field(
+        ...,
+        description='The LoRA file, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora`). A node resolves it to its own\nspelling at every spawn.\n',
+        min_length=1,
+    )
+    weight: float | None = Field(
+        1.0,
+        description='How strongly it applies, as the engine takes it: 1.0 is full\nstrength, 0 is none, and a negative weight is allowed.\n',
+    )
 
 
 class MlxQuantizationRule(StrEnum):
@@ -871,6 +924,10 @@ class EligibilityCandidate(BaseModel):
         description="The caller's handle for it, echoed as `ModelEligibility.modelId`.\nOpaque; unique within one request.\n",
     )
     format: ModelFormat
+    task: ModelTask | None = Field(
+        None,
+        description='What the model does (row 67a). Absent: `text`, as on a library\nmodel.\n',
+    )
     architecture: str | None = Field(
         None,
         description="GGUF's `general.architecture`, as the hub read it from the\nrepo's GGUF, or a safetensors folder's `architectures[0]`, from\nits remote `config.json`.\n",
@@ -961,12 +1018,24 @@ class FitModelKind(StrEnum):
     * `engine_table`: the engine's own table of what each model it runs
       needs, applied to this node by its adapter (`EngineFitModel.table`):
       Strata's setup's RAM figures and its low-RAM and RAM-budget modes.
+    * `image` (stable-diffusion.cpp, row 67a): the diffusion weights,
+      every companion file the model loads (VAE, text encoders, as
+      `LibraryModel.sizeBytes` sums them), a compute term that grows
+      with width x height x batch, and an overhead allowance, against
+      the cards' free memory. The constants are estimates, named in
+      the library and marked `approximate`, until a GPU measurement
+      replaces them. No context: `FitQuestion.contextLength` is
+      ignored and `EngineFit.contextLength` absent. A wrong estimate
+      does not become an out-of-memory failure, because the agent
+      starts the engine with a memory budget (`--max-vram`) and the
+      engine moves what does not fit to system memory.
 
     """
 
     spill = 'spill'
     reserved_share = 'reserved_share'
     engine_table = 'engine_table'
+    image = 'image'
 
 
 class FitQuestion(BaseModel):
@@ -999,6 +1068,19 @@ class FitQuestion(BaseModel):
     unifiedMemory: bool | None = Field(
         None,
         description='One pool shared with system memory (`MemoryBudget.unifiedMemory`).',
+    )
+    width: int | None = Field(
+        None,
+        description='`image` fit only: the image width in pixels. Absent: 1024.',
+        ge=1,
+    )
+    height: int | None = Field(
+        None,
+        description='`image` fit only: the image height in pixels. Absent: 1024.',
+        ge=1,
+    )
+    batch: int | None = Field(
+        None, description='`image` fit only: images made at once. Absent: 1.', ge=1
     )
 
 
@@ -2118,6 +2200,10 @@ class ModelCapabilities(BaseModel):
         None,
         description='A decision model: it answers typed questions with structured\nprobabilities through `POST /v1/systemone`, and it does not\nchat — `chat` is false whenever this is true, and offering\nit a conversation fails clearly instead of producing prose.\nTrue for a `kev_checkpoint`.\n',
     )
+    imageGeneration: bool | None = Field(
+        None,
+        description="An image model (row 67a): diffusion weights that make images\nfrom a prompt (`task` `image_generation`). `chat` is false\nwhenever this is true. Read off the file itself, never off a\nlist of known architectures: a GGUF whose tensors are diffusion\nblocks rather than a language model's, a single-file\nsafetensors holding a UNet or a diffusion transformer, or a\ndiffusers folder (`model_index.json`).\n",
+    )
 
 
 class ModelRef(BaseModel):
@@ -2198,6 +2284,141 @@ class ProfileRename(BaseModel):
     )
 
 
+class LibraryItemKind(StrEnum):
+    """
+    What a library item is (row 67a). Absent: `model`, as every item
+    was before.
+
+    * `model` — something an engine runs: `LibraryModel.task` says what
+      it does.
+    * `lora` — a LoRA (low-rank adapter): weights applied on top of a
+      base model, never run alone (`LoraDetail`). An image model's
+      LoRAs are applied from a profile's stack
+      (`ModelProfileSpec.loras`). The same kind is meant for a language
+      model's adapters (row 61): a GGUF with `general.type` `adapter`
+      and a safetensors adapter folder, listed under their base.
+    * `component` — one part of an image model that is not a model by
+      itself: a single-file VAE or text encoder (`ComponentDetail`).
+      It fills a slot of an image model (`ImageSlotFiles`). A text
+      encoder that is also a language model (a Qwen 3 GGUF) stays a
+      `model` and can fill a slot too.
+
+    """
+
+    model = 'model'
+    lora = 'lora'
+    component = 'component'
+
+
+class ImageModelLayout(StrEnum):
+    """
+    How an image model's files are laid out (row 67a), which decides how
+    an engine is given them.
+
+    * `checkpoint` — one file that holds everything: the diffusion
+      network, its VAE and its text encoders (a Stable Diffusion 1.x or
+      SDXL checkpoint). Started with the file alone (slot `model`).
+    * `diffusion` — the diffusion network alone (a FLUX, Z-Image or
+      Qwen-Image transformer, or a UNet without its VAE and encoders).
+      It needs companion files in other slots (`ImageModelDetail.slots`).
+    * `diffusers` — a diffusers folder (`model_index.json` with one
+      subfolder per part). One model, never one per subfolder.
+
+    """
+
+    checkpoint = 'checkpoint'
+    diffusion = 'diffusion'
+    diffusers = 'diffusers'
+
+
+class ImageSlotSource(StrEnum):
+    """
+    Where an image model's slot file came from (row 67a).
+
+    * `bundled` — inside the model's own file (a checkpoint's VAE).
+    * `same_folder` — a companion file found beside the model, of the
+      kind the slot takes. The automatic choice.
+    * `profile` — the person chose it on a profile (shown on the
+      profile, not here).
+    * `none` — nothing found. `ImageSlot.need` says what to add.
+
+    """
+
+    bundled = 'bundled'
+    same_folder = 'same_folder'
+    profile = 'profile'
+    none = 'none'
+
+
+class ComponentRole(StrEnum):
+    """
+    Which part of an image model a file is (row 67a), read off its
+    tensors. `diffusion` is the denoising network (UNet or diffusion
+    transformer), `vae` turns latents into pixels (a TAE too), and
+    `text_encoder` reads the prompt.
+
+    """
+
+    diffusion = 'diffusion'
+    vae = 'vae'
+    text_encoder = 'text_encoder'
+
+
+class ComponentDetail(BaseModel):
+    """
+    A single-file part of an image model (row 67a), on an item whose
+    `kind` is `component`.
+
+    """
+
+    role: ComponentRole
+    slot: str | None = Field(
+        None,
+        description='The slot it most likely fills, from its tensors: `vae`, `tae`,\n`clip_l`, `clip_g`, `t5xxl`, `llm`. A guess the person can\noverride by choosing it for another slot.\n',
+    )
+    family: str | None = Field(
+        None,
+        description='What its tensors show it belongs to, when they show it (`t5`, `clip_l`, `clip_g`, `sdxl`).',
+    )
+
+
+class LoraFamilySource(StrEnum):
+    """
+    Where `LoraDetail.baseFamily` was read: the file's own metadata
+    (kohya's `ss_base_model_version`, `modelspec.architecture`, a
+    GGUF's `general.architecture`), or the shape of its tensors.
+
+    """
+
+    metadata = 'metadata'
+    tensors = 'tensors'
+
+
+class LoraDetail(BaseModel):
+    """
+    A LoRA's facts (row 67a), on an item whose `kind` is `lora`. Written
+    to serve a language model's adapters too (row 61).
+
+    """
+
+    task: ModelTask | None = Field(
+        None,
+        description='What the base model does. Absent when the file does not show it.',
+    )
+    baseFamily: str | None = Field(
+        None,
+        description='The family of base model it was trained on ("sdxl", "sd1",\n"flux"), shown as "SDXL LoRA". A family that looks wrong for a\nmodel is a warning, never a block: the engine decides when it\nloads, and its message is shown.\n',
+    )
+    familySource: LoraFamilySource | None = None
+    baseModel: str | None = Field(
+        None,
+        description="The base model's name as the file's metadata gives it, when it gives one.",
+    )
+    rank: int | None = Field(
+        None, description="The adapter's rank, from its tensor shapes.", ge=1
+    )
+
+
 class ModelFileRole(StrEnum):
     """
     * `weights` — the file named on the launch line. Exactly one per
@@ -2213,6 +2434,14 @@ class ModelFileRole(StrEnum):
     * `config` / `tokenizer` / `index` — safetensors sidecars.
     * `other` — present in the model's directory, counted in
       `sizeBytes`, not classified.
+    * `vae` / `text_encoder` — an image model's companion (row 67a): a
+      VAE (or TAE) that turns latents into pixels, or a text encoder
+      (CLIP, T5, or a language model such as Qwen 3) that reads the
+      prompt. `ModelFile.slot` says which slot of the engine it fills.
+      Like a projector it is listed with the model it serves, so a
+      delete keeps it while another model or profile names it. The
+      same file may also be a library item of its own (a text-encoder
+      GGUF is a chat model too).
 
     """
 
@@ -2224,6 +2453,8 @@ class ModelFileRole(StrEnum):
     tokenizer = 'tokenizer'
     index = 'index'
     other = 'other'
+    vae = 'vae'
+    text_encoder = 'text_encoder'
 
 
 class ChatTemplateFallback(BaseModel):
@@ -3361,6 +3592,10 @@ class ModelRequirement(BaseModel):
     """
 
     format: ModelFormat
+    task: ModelTask | None = Field(
+        None,
+        description="The model's task must be this one (row 67a). Unlike the other\nfields, absent means `text`, not any: an engine from before\nimage models loads language models only, and must not claim a\ndiffusion file of a format it reads.\n",
+    )
     architectures: list[str] | None = Field(
         None,
         description="The model's `architecture` must be one of these: GGUF's\n`general.architecture`, or a safetensors folder's\n`architectures[0]`. Absent means any. Can be long: llama.cpp\ndeclares every architecture its installed build knows.\n",
@@ -3575,6 +3810,10 @@ class ModelFile(BaseModel):
     path: str = Field(..., description='Absolute path.')
     role: ModelFileRole
     sizeBytes: int | None = Field(None, ge=0)
+    slot: str | None = Field(
+        None,
+        description="For a `vae` or `text_encoder` file, and for an image model's\n`weights`: the engine slot it fills (`ImageSlotFiles` keys:\n`diffusion_model`, `model`, `vae`, `tae`, `llm`, `t5xxl`,\n`clip_l`, `clip_g`, ...).\n",
+    )
 
 
 class KeptModelFile(BaseModel):
@@ -3585,6 +3824,63 @@ class KeptModelFile(BaseModel):
     path: str
     sizeBytes: int | None = Field(None, ge=0)
     usedBy: list[ModelRef]
+
+
+class ImageSlot(BaseModel):
+    """
+    One part of an image model and the file that fills it by default
+    (row 67a). The default needs no choice from the person; each slot
+    is still theirs to change on a profile (`ModelProfileSpec.slots`).
+
+    """
+
+    id: str = Field(
+        ..., description="The engine's slot id (`ImageSlotFiles` keys).", min_length=1
+    )
+    kind: ComponentRole
+    required: bool | None = Field(
+        False,
+        description="The model cannot start without this slot filled. Known from the\nmodel's own files (a diffusion network alone always needs a VAE\nand at least one text encoder). Which text encoder an\narchitecture needs is the engine's knowledge: when nothing says,\nthe engine names what is missing when it loads.\n",
+    )
+    path: str | None = Field(
+        None,
+        description='The automatic file, as the library spells it. Absent when `source` is `bundled` or `none`.',
+    )
+    modelId: str | None = Field(
+        None,
+        description='The library item this file is, when it is one (a text encoder that is also a chat model, a component).',
+    )
+    source: ImageSlotSource
+    need: str | None = Field(
+        None,
+        description='When the slot is empty and required: what to add, in words\n("Add a VAE for this model"). A failure that names its cause.\n',
+    )
+
+
+class ImageModelDetail(BaseModel):
+    """
+    An image model's own facts (row 67a), read off its files. Present
+    when `task` is `image_generation`.
+
+    """
+
+    layout: ImageModelLayout
+    family: str | None = Field(
+        None,
+        description="The family the file declares or its tensors show: a GGUF's\n`general.architecture` (`flux`, `sd3`, `qwen_image`, ...), or\nwhat the tensor names show for a safetensors (`sd1`, `sdxl`,\n`flux`, ...). Free-form, never checked against a list: an\nengine decides what it runs when it loads.\n",
+    )
+    slots: list[ImageSlot] = Field(
+        ...,
+        description="Every slot the model's files show, with its automatic file:\nthe model's own weights first. A `checkpoint` lists `model`\nalone.\n",
+    )
+    missing: list[str] | None = Field(
+        None,
+        description='The ids of required slots no file fills, so the console says\nwhat to add before a launch fails. Empty: nothing known to be\nmissing.\n',
+    )
+    engineNote: str | None = Field(
+        None,
+        description='Why no engine here runs this layout, when that is known: a\ndiffusers folder that stable-diffusion.cpp does not load as a\nfolder.\n',
+    )
 
 
 class DraftFile(BaseModel):
@@ -3796,6 +4092,8 @@ class ModelProfile(BaseModel):
     flags: dict[str, Any] | None = None
     extraArgs: list[str] | None = None
     env: dict[str, str] | None = None
+    slots: dict[str, str] | None = Field(None, min_length=1)
+    loras: list[LoraStackEntry] | None = None
     notes: str | None = None
     builtBy: ProfileBuiltBy | None = Field(
         None,
@@ -3931,9 +4229,9 @@ class Fit(BaseModel):
         description='Compute buffers, the graph, the accelerator context. A flat\nallowance, and the reason this is an estimate rather than a\ncalculation.\n',
         ge=0,
     )
-    contextLength: int = Field(
-        ...,
-        description='The context this verdict is for. Change it and the verdict changes.',
+    contextLength: int | None = Field(
+        None,
+        description='The context this verdict is for. Change it and the verdict\nchanges. Absent for an `image` fit (row 67a), which has no\ncontext: its term is the image size.\n',
         ge=1,
     )
     kvCacheType: KvCacheType | None = None
@@ -4469,6 +4767,15 @@ class ModelProfileSpec(BaseModel):
     env: dict[str, str] | None = Field(
         None,
         description='Extra environment for the engine process. This is where\n`CUDA_VISIBLE_DEVICES` goes, and therefore where the\ntwo-replicas-on-two-GPUs case comes from: the same profile\ntwice with a different device pinned. It is also the\nstrongest argument for profiles being plural.\n',
+    )
+    slots: dict[str, str] | None = Field(
+        None,
+        description='For an image model (row 67a): the file the person chose for each\nslot, over the automatic one (`ImageModelDetail.slots`). A slot\nnot named keeps the automatic file. Several profiles of one\nmodel are several combinations ("FLUX klein + my VAE"). Copied\nonto `RuntimeSpec.slots` with the automatic files filled in.\nStored, not validated: the engine checks a combination when it\nloads, and its refusal is shown.\n',
+        min_length=1,
+    )
+    loras: list[LoraStackEntry] | None = Field(
+        None,
+        description='For an image model (row 67a): the LoRAs applied to every image\nthis profile makes, in order, each with its weight. Any length.\nCopied onto `RuntimeSpec.loras` verbatim.\n',
     )
     notes: str | None = Field(
         None,
@@ -5056,7 +5363,7 @@ class LibraryModel(BaseModel):
     )
     path: str = Field(
         ...,
-        description="Absolute path, verbatim, in the operator's own layout — the\nmodel's real identity, reported in full because the `id` is\nnot human-readable and nothing here should be hidden behind\na handle.\n\nA `.gguf` file for GGUF (the **first** shard when split), a\ndirectory for safetensors, the provenance file\n(`<name>.eugene-prepared.json`) for `prepared`. This is what\ngoes on a runtime's `modelPath`.\n\n**A path on the host this library runs on** — inside its\ncontainer, if it runs in one. A node that runs the engine\nelsewhere reaches the same file through its agent's\n`pathMappings` (M11): the declaration keeps this spelling,\nand the node resolves its own at every spawn. So this string\nis both the model's identity install-wide and the left-hand\nside of any mapping that reaches it.\n",
+        description="Absolute path, verbatim, in the operator's own layout — the\nmodel's real identity, reported in full because the `id` is\nnot human-readable and nothing here should be hidden behind\na handle.\n\nA `.gguf` file for GGUF (the **first** shard when split), a\ndirectory for safetensors (or one `.safetensors` file for an\nimage model, a component or a LoRA that is a single file, row\n67a), the provenance file\n(`<name>.eugene-prepared.json`) for `prepared`. This is what\ngoes on a runtime's `modelPath`.\n\n**A path on the host this library runs on** — inside its\ncontainer, if it runs in one. A node that runs the engine\nelsewhere reaches the same file through its agent's\n`pathMappings` (M11): the declaration keeps this spelling,\nand the node resolves its own at every spawn. So this string\nis both the model's identity install-wide and the left-hand\nside of any mapping that reaches it.\n",
     )
     root: str | None = Field(
         None,
@@ -5101,6 +5408,14 @@ class LibraryModel(BaseModel):
         description='The author\'s own size label, e.g. `"27B"`\n(`general.size_label`). A display string, not a number, and\nnot always present or accurate — it is what the person who\nuploaded the file typed. For GGUF it is usually the only\nanswer available to "how big is this model".\n',
     )
     capabilities: ModelCapabilities | None = None
+    kind: LibraryItemKind | None = None
+    task: ModelTask | None = Field(
+        None,
+        description='What the model does, for eligibility (row 67a). Absent: `text`.\nOnly a `kind` `model` item has one.\n',
+    )
+    image: ImageModelDetail | None = None
+    lora: LoraDetail | None = None
+    component: ComponentDetail | None = None
     files: list[ModelFile] | None = Field(
         None,
         description='Every file that belongs to this model, with its role. This\nis what makes a sharded model legible as one thing, and what\nshows the operator that the 900 MB projector next to their\nmodel is accounted for rather than missed.\n',
