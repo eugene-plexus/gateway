@@ -19,13 +19,22 @@ from pydantic import ValidationError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import chat_contract, door_paths
-from ._generated.models import ChatCompletionRequest, GeminiGenerateContentRequest, GeminiModel
+from ._generated.models import (
+    ChatCompletionRequest,
+    GeminiBatchEmbedContentsRequest,
+    GeminiEmbedContentRequest,
+    GeminiGenerateContentRequest,
+    GeminiModel,
+)
 
-METHODS = ("generateContent", "streamGenerateContent", "countTokens")
+CHAT_METHODS = ("generateContent", "streamGenerateContent", "countTokens")
+EMBED_METHODS = ("embedContent", "batchEmbedContents")
+METHODS = CHAT_METHODS
+ALL_METHODS = CHAT_METHODS + EMBED_METHODS
 BODY_PATHS = frozenset(
     f"/{version}/models/{{model:path}}:{method}"
     for version in ("v1", "v1beta")
-    for method in METHODS
+    for method in ALL_METHODS
 )
 PATHS = BODY_PATHS | {"/v1beta/models", "/v1beta/models/{model:path}"}
 _STATUS = {
@@ -131,14 +140,14 @@ async def authorize(request: Request) -> JSONResponse | None:
     return None
 
 
-def resolve(model: str, table: Any, store: Any) -> str:
+def resolve(model: str, table: Any, store: Any, *, default_role: str = "role:chat") -> str:
     model = model.removeprefix("models/")
     if table is not None and table.resolve(model).has_backends():
         return model
     for mapping in (store.get("geminiModelNames") or []) if store is not None else []:
         if mapping["model"] == model:
             return str(mapping["targets"][0])
-    return "role:chat"
+    return default_role
 
 
 def _alias(obj: dict[str, Any], camel: str, snake: str) -> Any:
@@ -364,9 +373,15 @@ def translate(
     if level is not None and budget is not None:
         raise Refusal("thinkingConfig: thinkingLevel conflicts with thinkingBudget.")
     if level is not None:
-        if level.lower() not in ("low", "medium", "high"):
-            raise Refusal("thinkingLevel: must be LOW, MEDIUM or HIGH.")
-        body["reasoning_effort"] = level.lower()
+        mapped_level = {
+            "minimal": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+        }.get(level.lower())
+        if mapped_level is None:
+            raise Refusal("thinkingLevel: must be MINIMAL, LOW, MEDIUM or HIGH.")
+        body["reasoning_effort"] = mapped_level
     if budget is not None and budget != -1:
         body["reasoning_effort"] = (
             "none"
@@ -480,14 +495,94 @@ class StreamResponse(StreamingResponse):
                 await close()
 
 
+def _extract_embed_item(
+    raw: Any,
+    *,
+    url_target: str,
+    table: Any,
+    store: Any,
+    prefix: str = "",
+) -> tuple[str, int | None, list[str]]:
+    if not isinstance(raw, dict):
+        raise Refusal(f"{prefix or 'body'}: must be a JSON object.")
+    try:
+        parsed = GeminiEmbedContentRequest.model_validate(raw)
+        chat_contract._check_objects(raw, parsed)
+    except ValidationError as exc:
+        loc = ".".join(str(x) for x in exc.errors()[0]["loc"])
+        full = f"{prefix}.{loc}" if prefix and loc else (prefix or loc or "body")
+        raise Refusal(f"{full}: {exc.errors()[0]['msg']}.") from exc
+    except chat_contract.Refusal as exc:
+        raise Refusal(exc.message) from exc
+    data = parsed.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+    if data.get("model"):
+        item_target = resolve(data["model"], table, store, default_role="role:embeddings")
+        if item_target != url_target:
+            raise Refusal(f"{prefix + '.' if prefix else ''}model: differs from the URL model.")
+    parts = data["content"]["parts"]
+    if any(set(p) - {"text"} or not isinstance(p.get("text"), str) for p in parts):
+        field = f"{prefix}.content.parts" if prefix else "content.parts"
+        raise Refusal(f"{field}: only text parts are supported for embeddings.")
+    text = "\n".join(p["text"] for p in parts)
+    dims = _alias(data, "outputDimensionality", "output_dimensionality")
+    task_type = _alias(data, "taskType", "task_type")
+    ignored: list[str] = []
+    if task_type is not None:
+        ignored.append("taskType")
+    if data.get("title") is not None:
+        ignored.append("title")
+    return text, dims, ignored
+
+
+def translate_embed(
+    raw: Any, *, url_target: str, table: Any, store: Any
+) -> tuple[list[str], int | None, list[str]]:
+    text, dims, ignored = _extract_embed_item(raw, url_target=url_target, table=table, store=store)
+    return [text], dims, ignored
+
+
+def translate_batch_embed(
+    raw: Any, *, url_target: str, table: Any, store: Any
+) -> tuple[list[str], int | None, list[str]]:
+    if not isinstance(raw, dict):
+        raise Refusal("body: must be a JSON object.")
+    try:
+        parsed = GeminiBatchEmbedContentsRequest.model_validate(raw)
+        chat_contract._check_objects(raw, parsed)
+    except ValidationError as exc:
+        loc = ".".join(str(x) for x in exc.errors()[0]["loc"])
+        raise Refusal(f"{loc or 'body'}: {exc.errors()[0]['msg']}.") from exc
+    except chat_contract.Refusal as exc:
+        raise Refusal(exc.message) from exc
+    texts: list[str] = []
+    dims_seen: set[int | None] = set()
+    ignored: list[str] = []
+    for index, item in enumerate(raw["requests"]):
+        text, dims, item_ignored = _extract_embed_item(
+            item, url_target=url_target, table=table, store=store, prefix=f"requests[{index}]"
+        )
+        texts.append(text)
+        dims_seen.add(dims)
+        for name in item_ignored:
+            if name not in ignored:
+                ignored.append(name)
+    if len(dims_seen) > 1:
+        raise Refusal("outputDimensionality: must match across every item in batchEmbedContents.")
+    dims = next(iter(dims_seen)) if dims_seen else None
+    return texts, dims, ignored
+
+
 def project(model: Any, *, name: str | None = None) -> GeminiModel:
     info = model.x_eugene_plexus
+    methods: list[str] = []
+    if info is None or not info.surfaces or "chat" in info.surfaces:
+        methods.extend(CHAT_METHODS)
+    if info is not None and info.surfaces and "embeddings" in info.surfaces:
+        methods.extend(EMBED_METHODS)
     result = GeminiModel(
         name=f"models/{name or model.id}",
         displayName=name or model.id,
-        supportedGenerationMethods=list(METHODS)
-        if info is None or not info.surfaces or "chat" in info.surfaces
-        else [],
+        supportedGenerationMethods=methods,
     )
     if info:
         result.inputTokenLimit = info.context_length

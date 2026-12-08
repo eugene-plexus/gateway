@@ -315,12 +315,20 @@ class BackendKind(StrEnum):
     embeddings, images, Veo video, speech and transcription, translated
     both ways, with each model's capabilities from Google's own listing.
 
+    `agy_cli` and `gemini_cli` shell out to the Antigravity CLI (`agy`)
+    and Gemini CLI (`gemini`) respectively (row 77), locked down to text
+    only with tools denied so an operator's Antigravity or Google
+    subscription becomes another backend beside `claude_code_cli` and
+    `codex_cli`.
+
     """
 
     anthropic_api = 'anthropic_api'
     openai_api = 'openai_api'
     claude_code_cli = 'claude_code_cli'
     codex_cli = 'codex_cli'
+    agy_cli = 'agy_cli'
+    gemini_cli = 'gemini_cli'
     openai_compat_http = 'openai_compat_http'
     systemone_http = 'systemone_http'
     elevenlabs_http = 'elevenlabs_http'
@@ -3910,7 +3918,7 @@ class Fit(BaseModel):
     )
     weightsBytes: int | None = Field(
         None,
-        description="Summed over the candidate's files, shards included. For an\non-disk GGUF, excludes a separate vision projector whose size\nis known: guidance covers loading the main model. Unknown\nprojector sizes retain the conservative disk total.\n",
+        description="Summed over the candidate's files, shards included, less any\n`lazyBytes` that llama.cpp keeps memory-mapped on disk rather\nthan loading into graphics memory. For an on-disk GGUF, also\nexcludes a separate vision projector and draft companions whose\nsizes are known: guidance covers loading the main model. Unknown\nprojector sizes retain the conservative disk total.\n",
         ge=0,
     )
     kvCacheBytes: int | None = Field(
@@ -3942,6 +3950,11 @@ class Fit(BaseModel):
     expertBytes: int | None = Field(
         None,
         description='The part of `weightsBytes` that is MoE expert tensors; null when unknown, 0 for a dense model.',
+        ge=0,
+    )
+    lazyBytes: int | None = Field(
+        None,
+        description='Bytes excluded from `weightsBytes` because llama.cpp keeps them\nlazily memory-mapped on disk (`per_layer_token_embd.weight` over\n4 GiB) rather than loading them into graphics memory. 0 when none;\nnull when the tensor table was not read.\n',
         ge=0,
     )
     offload: FitOffload | None = Field(
@@ -4840,6 +4853,11 @@ class GgufDetail(BaseModel):
     expertBytes: int | None = Field(
         None,
         description='Bytes of mixture-of-experts expert tensors (names carrying\n`_exps`), summed from the tensor table that follows the KV\nblock: names, shapes and offsets, never a weight. 0 for a\ndense model. Null when the table was not read (a scan from\nbefore 2026-09-30, or a header cut short).\n\nThe number that tells a MoE model from a dense one of the\nsame size: on Qwen3-30B-A3B Q4_K_M it is 16.35 GiB of 17.28,\nand everything else is 0.93 GiB, so a small card holds all of\nthat plus the cache and llama.cpp moves only experts to system\nmemory (`docs/design/moe-aware-fit.md` §0).\n',
+        ge=0,
+    )
+    lazyBytes: int | None = Field(
+        None,
+        description='Bytes of tensors llama.cpp reads lazily from a host memory\nmapping in its default `LLAMA_LAZY_MODE_AUTO` mode rather than\nloading into graphics memory — `per_layer_token_embd.weight`\nwhen larger than 4 GiB (Qwen 4 PLE, Gemma 4 PLE, DeepSeek V4.1\nand HY-V4-Flash Engram tables; `src/llama-model-loader.cpp`\n`lazy_read::add`). 0 when the model has none. Null when the\ntensor table was not read.\n',
         ge=0,
     )
     projectorPath: str | None = Field(

@@ -136,8 +136,8 @@ class GeminiFunctionCallingConfig(BaseModel):
 
 class GeminiThinkingConfig(BaseModel):
     """
-    thinkingLevel LOW, MEDIUM, HIGH maps to reasoning_effort low, medium, high (case
-    insensitive). thinkingBudget maps 0 to none, 1..1024 to low, 1025..8192 to medium, larger
+    thinkingLevel MINIMAL, LOW, MEDIUM, HIGH maps to reasoning_effort none, low, medium, high
+    (case insensitive). thinkingBudget maps 0 to none, 1..1024 to low, 1025..8192 to medium, larger
     values to high; -1 leaves the backend default. An exact positive budget is not promised:
     thinkingConfig.thinkingBudget is named in ignored-settings when reduced to effort. A level
     and budget together are a 400 naming thinkingConfig. includeThoughts controls returning
@@ -191,6 +191,18 @@ class GeminiUsageMetadata(BaseModel):
 class GeminiCountTokensResponse(BaseModel):
     totalTokens: int = Field(..., ge=0)
     cachedContentTokenCount: int | None = Field(None, ge=0)
+
+
+class GeminiContentEmbedding(BaseModel):
+    values: list[float]
+
+
+class GeminiEmbedContentResponse(BaseModel):
+    embedding: GeminiContentEmbedding
+
+
+class GeminiBatchEmbedContentsResponse(BaseModel):
+    embeddings: list[GeminiContentEmbedding]
 
 
 class GeminiModel(BaseModel):
@@ -334,12 +346,20 @@ class BackendKind(StrEnum):
     embeddings, images, Veo video, speech and transcription, translated
     both ways, with each model's capabilities from Google's own listing.
 
+    `agy_cli` and `gemini_cli` shell out to the Antigravity CLI (`agy`)
+    and Gemini CLI (`gemini`) respectively (row 77), locked down to text
+    only with tools denied so an operator's Antigravity or Google
+    subscription becomes another backend beside `claude_code_cli` and
+    `codex_cli`.
+
     """
 
     anthropic_api = 'anthropic_api'
     openai_api = 'openai_api'
     claude_code_cli = 'claude_code_cli'
     codex_cli = 'codex_cli'
+    agy_cli = 'agy_cli'
+    gemini_cli = 'gemini_cli'
     openai_compat_http = 'openai_compat_http'
     systemone_http = 'systemone_http'
     elevenlabs_http = 'elevenlabs_http'
@@ -5004,6 +5024,20 @@ class GeminiCandidate(BaseModel):
         None,
         description='STOP for stop or tool calls, MAX_TOKENS for length, SAFETY only for observed\ncontent_filter. Never invent a safety refusal.',
     )
+
+
+class GeminiEmbedContentRequest(BaseModel):
+    model: str | None = None
+    content: GeminiContent
+    taskType: str | None = None
+    task_type: str | None = None
+    title: str | None = None
+    outputDimensionality: int | None = Field(None, ge=1)
+    output_dimensionality: int | None = Field(None, ge=1)
+
+
+class GeminiBatchEmbedContentsRequest(BaseModel):
+    requests: list[GeminiEmbedContentRequest] = Field(..., min_length=1)
 
 
 class GeminiListModelsResponse(BaseModel):

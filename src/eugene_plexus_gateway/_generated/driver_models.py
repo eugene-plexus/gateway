@@ -328,12 +328,20 @@ class BackendKind(StrEnum):
     embeddings, images, Veo video, speech and transcription, translated
     both ways, with each model's capabilities from Google's own listing.
 
+    `agy_cli` and `gemini_cli` shell out to the Antigravity CLI (`agy`)
+    and Gemini CLI (`gemini`) respectively (row 77), locked down to text
+    only with tools denied so an operator's Antigravity or Google
+    subscription becomes another backend beside `claude_code_cli` and
+    `codex_cli`.
+
     """
 
     anthropic_api = 'anthropic_api'
     openai_api = 'openai_api'
     claude_code_cli = 'claude_code_cli'
     codex_cli = 'codex_cli'
+    agy_cli = 'agy_cli'
+    gemini_cli = 'gemini_cli'
     openai_compat_http = 'openai_compat_http'
     systemone_http = 'systemone_http'
     elevenlabs_http = 'elevenlabs_http'

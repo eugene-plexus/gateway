@@ -527,3 +527,83 @@ def test_refusals_name_the_field(door, extra: dict, field: str) -> None:
     assert response.status_code == 400, response.text
     assert field in response.json()["error"]["message"]
     assert not driver.calls
+
+
+def test_thinking_level_minimal_maps_to_none(door) -> None:
+    client, driver = door
+    response = client.post(
+        "/v1beta/models/fixture/chat:generateContent",
+        json=ask(generationConfig={"thinkingConfig": {"thinkingLevel": "MINIMAL"}}),
+    )
+    assert response.status_code == 200, response.text
+    assert driver.calls[-1].reasoningEffort.value == "none"
+
+
+@pytest.mark.parametrize("version", ["v1beta", "v1"])
+def test_embed_content_and_batch_embed_contents(settings: Settings, version: str) -> None:
+    embedder = FakeDriverClient(
+        name="embed",
+        model_id="embed/qwen3",
+        surfaces=["embeddings"],
+        supports_embeddings=True,
+    )
+    app = create_app(settings=settings)
+    app.state.routing = make_routing_table(
+        embedder, slots=[{"model": "role:embeddings", "targets": ["embed/qwen3"]}]
+    )
+    with TestClient(app) as client:
+        listed = client.get("/v1beta/models").json()["models"]
+        entry = next(m for m in listed if m["name"] == "models/embed/qwen3")
+        assert entry["supportedGenerationMethods"] == ["embedContent", "batchEmbedContents"]
+
+        single = client.post(
+            f"/{version}/models/gemini-embedding-001:embedContent",
+            json={
+                "content": {"parts": [{"text": "hello world"}]},
+                "taskType": "RETRIEVAL_QUERY",
+                "outputDimensionality": 3,
+            },
+        )
+        assert single.status_code == 200, single.text
+        assert single.json() == {"embedding": {"values": [5.0, 6.0, 7.0, 8.0]}}
+        assert single.headers["x-eugene-plexus-model"] == "embed/qwen3"
+        assert "taskType" in single.headers["x-eugene-plexus-ignored-settings"]
+        assert "outputDimensionality" in single.headers["x-eugene-plexus-ignored-settings"]
+
+        batch = client.post(
+            f"/{version}/models/embed/qwen3:batchEmbedContents",
+            json={
+                "requests": [
+                    {"model": "models/embed/qwen3", "content": {"parts": [{"text": "first"}]}},
+                    {"model": "models/embed/qwen3", "content": {"parts": [{"text": "second"}]}},
+                ]
+            },
+        )
+        assert batch.status_code == 200, batch.text
+        assert batch.json() == {
+            "embeddings": [
+                {"values": [5.0, 6.0, 7.0, 8.0]},
+                {"values": [5.0, 6.0, 7.0, 8.0]},
+            ]
+        }
+
+        mixed = client.post(
+            f"/{version}/models/embed/qwen3:batchEmbedContents",
+            json={
+                "requests": [
+                    {"content": {"parts": [{"text": "a"}]}, "outputDimensionality": 64},
+                    {"content": {"parts": [{"text": "b"}]}, "outputDimensionality": 128},
+                ]
+            },
+        )
+        assert mixed.status_code == 400
+        assert "outputDimensionality" in mixed.json()["error"]["message"]
+
+        bad_part = client.post(
+            f"/{version}/models/embed/qwen3:embedContent",
+            json={
+                "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}
+            },
+        )
+        assert bad_part.status_code == 400
+        assert "content.parts" in bad_part.json()["error"]["message"]

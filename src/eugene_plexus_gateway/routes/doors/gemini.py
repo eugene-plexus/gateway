@@ -11,7 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ... import admission, anthropic, gemini, ignored_settings, server_tools
-from ..._generated.driver_models import GenerateResponse
+from ..._generated.driver_models import EmbedRequest, GenerateResponse
 from ..._generated.models import (
     ChatCompletionRequest,
     ModelList,
@@ -19,19 +19,25 @@ from ..._generated.models import (
     WebSearchAvailability,
 )
 from ...disconnect import ClientGone, serve_while_connected
-from ...driver_client import DriverError
+from ...driver_client import DriverError, TieredClient
 from ...images import max_images
 from ...routing import collect_attempts
 from ._prepare import _counted, _prepare, _Serving
 from ._shared import (
+    _driver_failure,
     _error,
     _Failure,
+    _no_door_yet,
     _no_such_model,
+    _not_ready,
     _record,
     _routing,
     _routing_info,
     _serve_failure,
     _store,
+    _timeout_seconds,
+    _wrong_first_target,
+    _wrong_surface,
 )
 
 router = APIRouter(tags=["inference"])
@@ -323,3 +329,114 @@ async def _stream_gemini(
             yield frame(gemini.response_of(response, body.model, thoughts, text=False))
         except gemini.Refusal as exc:
             yield frame(gemini.error_body(502, exc.message))
+
+
+@router.post("/v1beta/models/{model:path}:embedContent")
+@router.post("/v1/models/{model:path}:embedContent")
+@router.post("/v1beta/models/{model:path}:batchEmbedContents")
+@router.post("/v1/models/{model:path}:batchEmbedContents")
+async def create_gemini_embeddings(request: Request, model: str) -> Any:
+    """Native Gemini embeddings (`:embedContent` and `:batchEmbedContents`, row 78).
+
+    Shares the gateway's same-model-only `pick_embedding` path so a Gemini
+    embeddings call never cascades across vector spaces.
+    """
+    if denied := await gemini.authorize(request):
+        return denied
+    try:
+        raw = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return gemini.error_response(400, "body: must be valid JSON.")
+    method = request.url.path.rsplit(":", 1)[-1]
+    is_batch = method == "batchEmbedContents"
+    table = _routing(request)
+    target = gemini.resolve(model, table, _store(request), default_role="role:embeddings")
+    try:
+        if is_batch:
+            inputs, dimensions, ignored = gemini.translate_batch_embed(
+                raw, url_target=target, table=table, store=_store(request)
+            )
+        else:
+            inputs, dimensions, ignored = gemini.translate_embed(
+                raw, url_target=target, table=table, store=_store(request)
+            )
+    except gemini.Refusal as exc:
+        return gemini.error_response(400, exc.message)
+
+    await admission.authorize(request, target)
+    if table is None:
+        return gemini.error_response(
+            503, "The gateway is starting up or in safe mode; no routing table exists yet."
+        )
+    resolution = await admission.permitted(table.resolve(target))
+    if not resolution.has_backends():
+        return _gemini_failure(_no_such_model(target, table))
+    if mismatch := _wrong_first_target(resolution, "embeddings"):
+        return _gemini_failure(mismatch)
+    surfaces = resolution.surfaces()
+    if surfaces and "embeddings" not in surfaces:
+        return _gemini_failure(
+            _wrong_surface(target, surfaces, wanted="embeddings", instead=":generateContent")
+        )
+    if not surfaces and (reported := resolution.reported_surfaces()):
+        return _gemini_failure(_no_door_yet(target, reported, wanted="embeddings"))
+
+    client = table.pick_embedding(resolution)
+    if client is None and await table.refresh_if_stale():
+        resolution = await admission.permitted(table.resolve(target))
+        client = table.pick_embedding(resolution)
+    if client is None:
+        return _gemini_failure(_not_ready(resolution, None))
+
+    if isinstance(client, TieredClient):
+        client.authorize_attempt = admission.before_attempt
+    try:
+        result = await serve_while_connected(
+            request,
+            client.embed(
+                EmbedRequest(
+                    input=inputs,
+                    dimensions=dimensions,
+                    localOnly=admission.local_only(),
+                    requestId=str(admission.request_id()) if admission.request_id() else None,
+                )
+            ),
+            what="a Gemini embeddings request",
+        )
+    except ClientGone:
+        return gemini.error_response(
+            499, "The client disconnected; the backend call was cancelled."
+        )
+    except DriverError as exc:
+        return _gemini_failure(_driver_failure(exc))
+    except httpx.TimeoutException as exc:
+        timeout_s = _timeout_seconds(_store(request))
+        return gemini.error_response(
+            504,
+            f"No backend serving {target!r} answered within the gateway's "
+            f"requestTimeoutSeconds ({timeout_s:g}s). ({type(exc).__name__})",
+        )
+    except httpx.HTTPError as exc:
+        return gemini.error_response(
+            502, f"A backend serving {target!r} failed ({type(exc).__name__})."
+        )
+
+    context = admission.current.get()
+    if context is not None:
+        context.embedding_result = result
+    effective_ignored = list(ignored)
+    if dimensions is not None:
+        observed = getattr(result, "ignored_settings", None)
+        if observed is not None:
+            if "dimensions" in observed and "outputDimensionality" not in effective_ignored:
+                effective_ignored.append("outputDimensionality")
+        elif result.backend != "gemini_api" and "outputDimensionality" not in effective_ignored:
+            effective_ignored.append("outputDimensionality")
+    headers: dict[str, str] = {"x-eugene-plexus-model": result.modelId or target}
+    if effective_ignored:
+        headers["x-eugene-plexus-ignored-settings"] = ", ".join(effective_ignored)
+    if is_batch:
+        return JSONResponse(
+            {"embeddings": [{"values": vec} for vec in result.embeddings]}, headers=headers
+        )
+    return JSONResponse({"embedding": {"values": result.embeddings[0]}}, headers=headers)
