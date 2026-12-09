@@ -2149,6 +2149,38 @@ class TranscriptionUsage(BaseModel):
     totalTokens: int | None = None
 
 
+class LoraStackMode(StrEnum):
+    """
+    * `add` — the request's LoRAs come after the runtime's stack.
+    * `replace` — only the request's LoRAs apply.
+
+    """
+
+    add = 'add'
+    replace = 'replace'
+
+
+class ImageProgress(BaseModel):
+    """
+    A `progress` event on `/v1/image/stream` (row 67a-3): the engine's
+    own job progress, as stable-diffusion.cpp reports it.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    stage: str = Field(..., max_length=64)
+    step: int | None = None
+    steps: int | None = None
+    unit: str | None = None
+    samplingPass: int | None = Field(
+        None, description="sd.cpp's `pass`, from 1; 0 before sampling starts.", ge=0
+    )
+    elapsedMs: int | None = Field(None, ge=0)
+    queuePosition: int | None = Field(None, ge=0)
+
+
 class ImageData(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -2798,59 +2830,22 @@ class VideoPrice(BaseModel):
     )
 
 
-class ImageCapabilities(BaseModel):
+class LocalImageDefaults(BaseModel):
     """
-    For an `image` model (P4): what its listing says it takes, which the
-    gateway routes on. **Absent or null means the backend checks its own
-    fields**, and its refusal is relayed: an OpenAI account's image
-    models, whose API is the reference and which lists nothing per
-    model. **An empty list means not taken**: OpenRouter ignores an
-    unlisted `quality` or `background` with a 200 (measured), so a model
-    whose listing does not name one is routed around for it.
-
+    The engine's defaults for the loaded model, from its recipe where it has one.
     """
 
     model_config = ConfigDict(
         extra='forbid',
     )
-    streaming: bool | None = Field(
-        None,
-        description="Whether `/v1/image/stream` gives partial renders. From\nOpenRouter's `supports_streaming` (8 of 55, measured); for\nOpenAI's API, its GPT image models and not `dall-e-*`.\n",
-    )
-    maxImages: int | None = Field(
-        None, description='The largest `n`. Null when the backend checks it.', ge=1
-    )
-    minReferences: int | None = Field(
-        0,
-        description='At least this many reference images. One on a model that only\nedits (five on OpenRouter, measured), which a generation routes\naround.\n',
-        ge=0,
-    )
-    maxReferences: int | None = Field(
-        None,
-        description='At most this many reference images; 0 cannot edit. Null when\nthe backend checks it.\n',
-        ge=0,
-    )
-    mask: bool | None = Field(
-        None,
-        description="Whether `mask` is honoured. OpenAI's API only (OpenRouter ignores it, measured).",
-    )
-    qualities: list[str] | None = Field(
-        None,
-        description='The `quality` values taken; `[]` none, null the backend checks.',
-    )
-    backgrounds: list[str] | None = Field(
-        None,
-        description='The `background` values taken; `[]` none, null the backend checks.',
-    )
-    outputFormats: list[str] | None = Field(
-        None,
-        description='The `output_format` values taken. Null where the listing does\nnot say: carried, and the answer labelled by its bytes (P2-2).\n',
-    )
-    sizeMultiple: int | None = Field(
-        None,
-        description="A local image model's `size` takes any width and height that are\nmultiples of this many pixels (row 67a: stable-diffusion.cpp\ntakes multiples of 8, or the model's own larger step). Null or\nabsent: the backend checks the size itself.\n",
-        ge=1,
-    )
+    negativePrompt: str | None = None
+    steps: int | None = None
+    cfg: float | None = None
+    sampler: str | None = None
+    scheduler: str | None = None
+    strength: float | None = None
+    width: int | None = None
+    height: int | None = None
 
 
 class Locality(StrEnum):
@@ -3379,63 +3374,37 @@ class TranscribeResponse(BaseModel):
     latencyMs: int | None = None
 
 
-class ImageRequest(BaseModel):
+class LocalImageRequest(BaseModel):
     """
-    One request for images (P4). Settings are strings here: the gateway
-    has already checked them against OpenAI's values and routed them to
-    a model whose listing takes them (A2); this driver carries them.
+    Settings for a local image engine, from the gateway's
+    `x_eugene_plexus.image` (row 67a-3). Taken only by a model whose
+    listing carries `capabilities.image.local`; any other refuses it
+    (400). A field left out takes the engine's default for the loaded
+    model.
 
     """
 
     model_config = ConfigDict(
         extra='forbid',
     )
-    model: str | None = Field(
+    negativePrompt: str | None = Field(None, max_length=32000)
+    steps: int | None = Field(None, ge=1, le=500)
+    cfg: float | None = Field(None, ge=0.0, le=100.0)
+    seed: int | None = Field(
+        None, description='Left out, or -1, is a new random seed.', ge=-1, le=4294967295
+    )
+    sampler: str | None = Field(None, pattern='^[A-Za-z0-9_+.-]{1,48}$')
+    scheduler: str | None = Field(None, pattern='^[A-Za-z0-9_+.-]{1,48}$')
+    strength: float | None = Field(None, ge=0.0, le=1.0)
+    loras: list[LoraStackEntry] | None = Field(
         None,
-        description="Which of this driver's models the request is for: an `id` from\n`DriverInfo.models`, **unprefixed** — the gateway strips the\n`<driver name>/` it added. Optional so a caller from before P1\nstill works against a single-model driver, which serves its one\nmodel when this is absent. An account driver refuses a request\nwithout it (400, `#model-required`), and every driver refuses a\nmodel it does not list (404, `#model-not-served`) before calling\nits backend.\n",
-        min_length=1,
-    )
-    localOnly: bool | None = Field(
-        False,
-        description='As `GenerateRequest.localOnly`: refuse before forwarding the\nprompt or any image unless the active engine is classified local.\n',
-    )
-    prompt: str = Field(
-        ...,
-        description="OpenAI's limit for its GPT image models.",
-        max_length=32000,
-        min_length=1,
-    )
-    n: int | None = Field(None, ge=1, le=10)
-    size: str | None = Field(
-        None,
-        description='`WIDTHxHEIGHT` or `auto`, carried as sent. No OpenRouter model\nlists it and OpenRouter translates it (measured).\n',
+        description="Library paths, as the Library spells them; the gateway has\nchecked each is a Library item of kind `lora`. This driver\nopens each through the node's own spelling of the Library\nfolder it lies in (`imageLibraryFolders`, set by the agent)\nand refuses one that lies in none, or that is not a\n`.safetensors`, `.sft` or `.gguf` file there.\n",
         max_length=32,
     )
-    quality: str | None = Field(None, max_length=16)
-    background: str | None = Field(None, max_length=16)
-    outputFormat: str | None = Field(
-        None,
-        description="Carried where the model's listing does not name it, because\ngpt-image-1-mini honours it unlisted (measured). The answer's\n`mediaType` says what the image is.\n",
-        max_length=8,
+    loraMode: LoraStackMode | None = 'add'
+    progress: bool | None = Field(
+        False, description='On `/v1/image/stream`, also send `progress` events.'
     )
-    outputCompression: int | None = Field(None, ge=0, le=100)
-    moderation: str | None = Field(None, max_length=16)
-    style: str | None = Field(None, max_length=16)
-    user: str | None = Field(None, max_length=256)
-    inputFidelity: str | None = Field(None, max_length=8)
-    references: list[ImageData] | None = Field(
-        None,
-        description='The images to edit. Present makes this an edit; at most 25 MiB\ndecoded across these and `mask`.\n',
-        max_length=16,
-    )
-    mask: ImageData | None = None
-    partialImages: int | None = Field(
-        None,
-        description='For `/v1/image/stream`, how many partial renders to ask for.',
-        ge=0,
-        le=3,
-    )
-    requestId: UUID | None = None
 
 
 class ImageResponse(BaseModel):
@@ -3654,6 +3623,31 @@ class VideoCapabilities(BaseModel):
         None,
         description="Its price list, read from OpenRouter's `pricing_skus`, in the\nlines a request can be priced by (`gateway.yaml`'s\n`ModelRoutingInfo.video_prices` says how). Null when the listing\nhas no line for a second of output. Added 2026-10-08.\n",
     )
+
+
+class LocalImageCapabilities(BaseModel):
+    """
+    What a local image engine takes in `ImageRequest.local`, read from
+    the engine for the loaded model (stable-diffusion.cpp's
+    `GET /sdcpp/v1/capabilities`): its own sampler and scheduler names
+    and its recipe's defaults. No list of ours.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    defaults: LocalImageDefaults | None = None
+    samplers: list[str] | None = None
+    schedulers: list[str] | None = None
+    loras: bool | None = Field(
+        None, description='Whether `ImageRequest.local.loras` is taken.'
+    )
+    progress: bool | None = Field(
+        None, description='Whether `/v1/image/stream` can send `progress` events.'
+    )
+    maxWidth: int | None = None
+    maxHeight: int | None = None
 
 
 class InputAudioContentPart(BaseModel):
@@ -3985,6 +3979,149 @@ class ModerateRequest(BaseModel):
     requestId: UUID | None = None
 
 
+class ImageRequest(BaseModel):
+    """
+    One request for images (P4). Settings are strings here: the gateway
+    has already checked them against OpenAI's values and routed them to
+    a model whose listing takes them (A2); this driver carries them.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    model: str | None = Field(
+        None,
+        description="Which of this driver's models the request is for: an `id` from\n`DriverInfo.models`, **unprefixed** — the gateway strips the\n`<driver name>/` it added. Optional so a caller from before P1\nstill works against a single-model driver, which serves its one\nmodel when this is absent. An account driver refuses a request\nwithout it (400, `#model-required`), and every driver refuses a\nmodel it does not list (404, `#model-not-served`) before calling\nits backend.\n",
+        min_length=1,
+    )
+    localOnly: bool | None = Field(
+        False,
+        description='As `GenerateRequest.localOnly`: refuse before forwarding the\nprompt or any image unless the active engine is classified local.\n',
+    )
+    prompt: str = Field(
+        ...,
+        description="OpenAI's limit for its GPT image models.",
+        max_length=32000,
+        min_length=1,
+    )
+    n: int | None = Field(None, ge=1, le=10)
+    size: str | None = Field(
+        None,
+        description='`WIDTHxHEIGHT` or `auto`, carried as sent. No OpenRouter model\nlists it and OpenRouter translates it (measured).\n',
+        max_length=32,
+    )
+    quality: str | None = Field(None, max_length=16)
+    background: str | None = Field(None, max_length=16)
+    outputFormat: str | None = Field(
+        None,
+        description="Carried where the model's listing does not name it, because\ngpt-image-1-mini honours it unlisted (measured). The answer's\n`mediaType` says what the image is.\n",
+        max_length=8,
+    )
+    outputCompression: int | None = Field(None, ge=0, le=100)
+    moderation: str | None = Field(None, max_length=16)
+    style: str | None = Field(None, max_length=16)
+    user: str | None = Field(None, max_length=256)
+    inputFidelity: str | None = Field(None, max_length=8)
+    references: list[ImageData] | None = Field(
+        None,
+        description='The images to edit. Present makes this an edit; at most 25 MiB\ndecoded across these and `mask`.\n',
+        max_length=16,
+    )
+    mask: ImageData | None = None
+    partialImages: int | None = Field(
+        None,
+        description='For `/v1/image/stream`, how many partial renders to ask for.',
+        ge=0,
+        le=3,
+    )
+    local: LocalImageRequest | None = None
+    requestId: UUID | None = None
+
+
+class ImageCapabilities(BaseModel):
+    """
+    For an `image` model (P4): what its listing says it takes, which the
+    gateway routes on. **Absent or null means the backend checks its own
+    fields**, and its refusal is relayed: an OpenAI account's image
+    models, whose API is the reference and which lists nothing per
+    model. **An empty list means not taken**: OpenRouter ignores an
+    unlisted `quality` or `background` with a 200 (measured), so a model
+    whose listing does not name one is routed around for it.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    streaming: bool | None = Field(
+        None,
+        description="Whether `/v1/image/stream` gives partial renders. From\nOpenRouter's `supports_streaming` (8 of 55, measured); for\nOpenAI's API, its GPT image models and not `dall-e-*`.\n",
+    )
+    maxImages: int | None = Field(
+        None, description='The largest `n`. Null when the backend checks it.', ge=1
+    )
+    minReferences: int | None = Field(
+        0,
+        description='At least this many reference images. One on a model that only\nedits (five on OpenRouter, measured), which a generation routes\naround.\n',
+        ge=0,
+    )
+    maxReferences: int | None = Field(
+        None,
+        description='At most this many reference images; 0 cannot edit. Null when\nthe backend checks it.\n',
+        ge=0,
+    )
+    mask: bool | None = Field(
+        None,
+        description="Whether `mask` is honoured. OpenAI's API only (OpenRouter ignores it, measured).",
+    )
+    qualities: list[str] | None = Field(
+        None,
+        description='The `quality` values taken; `[]` none, null the backend checks.',
+    )
+    backgrounds: list[str] | None = Field(
+        None,
+        description='The `background` values taken; `[]` none, null the backend checks.',
+    )
+    outputFormats: list[str] | None = Field(
+        None,
+        description='The `output_format` values taken. Null where the listing does\nnot say: carried, and the answer labelled by its bytes (P2-2).\n',
+    )
+    sizeMultiple: int | None = Field(
+        None,
+        description="A local image model's `size` takes any width and height that are\nmultiples of this many pixels (row 67a: stable-diffusion.cpp\ntakes multiples of 8, or the model's own larger step). Null or\nabsent: the backend checks the size itself.\n",
+        ge=1,
+    )
+    local: LocalImageCapabilities | None = Field(
+        None,
+        description='Present only for a local image engine (row 67a-3): it takes\n`ImageRequest.local`. Absent everywhere else, which refuses it.\n',
+    )
+
+
+class EngineFitModel(BaseModel):
+    """
+    How one engine uses memory, declared by its adapter beside `accepts`
+    (`EngineDescriptor.fit`; LS6, Troy's L11: data where it can be). The
+    library applies it (`POST /v1/eligibility` with `fit`,
+    `GET /v1/models/{id}/fit` with `fitModel`). An engine that declares
+    none has its fit *not estimated*, never another engine's number in
+    its place.
+
+    """
+
+    kind: FitModelKind
+    gpuMemoryUtilization: float | None = Field(
+        None,
+        description="`reserved_share`: the share of each card's total memory the\nengine takes when a launch sets none, its own default (vLLM's is\n0.92 on upstream main; it was 0.9 before).\n",
+        gt=0.0,
+        le=1.0,
+    )
+    table: list[EngineTableFit] | None = Field(
+        None,
+        description="`engine_table`: the engine's answer for each model it runs, on\nthe node that reported it.\n",
+    )
+
+
 class Capabilities(BaseModel):
     """
     What one model can do behind this driver, which the gateway keys
@@ -4044,27 +4181,65 @@ class Capabilities(BaseModel):
     video: VideoCapabilities | None = None
 
 
-class EngineFitModel(BaseModel):
-    """
-    How one engine uses memory, declared by its adapter beside `accepts`
-    (`EngineDescriptor.fit`; LS6, Troy's L11: data where it can be). The
-    library applies it (`POST /v1/eligibility` with `fit`,
-    `GET /v1/models/{id}/fit` with `fitModel`). An engine that declares
-    none has its fit *not estimated*, never another engine's number in
-    its place.
-
-    """
-
-    kind: FitModelKind
-    gpuMemoryUtilization: float | None = Field(
-        None,
-        description="`reserved_share`: the share of each card's total memory the\nengine takes when a launch sets none, its own default (vLLM's is\n0.92 on upstream main; it was 0.9 before).\n",
-        gt=0.0,
-        le=1.0,
+class MessageContent1(
+    RootModel[
+        list[
+            TextContentPart | ImageContentPart | InputAudioContentPart | FileContentPart
+        ]
+    ]
+):
+    root: list[
+        TextContentPart | ImageContentPart | InputAudioContentPart | FileContentPart
+    ] = Field(
+        ...,
+        description='Text, null for an assistant tool-call turn, or ordered content parts.\nImages ride on user messages and on tool results (the gateway carries\na tool\'s picture on the next user message). Audio and files ride on\nuser messages only.\n\nImages are inline PNG/JPEG only: the gateway\'s `maxImagesPerRequest`\nper request (12 by default, at most 64, counted across the whole\nconversation), 5 MiB decoded each, 10 MiB decoded total, 16 million\npixels each, maximum dimension 8192. The inference-driver enforces\nthe ceiling of 64; the gateway enforces the setting.\n\nTool pictures count toward these same limits. On all three gateway\ndoors (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), when\ntool pictures exceed the image count or decoded-byte limits, the\ngateway keeps the newest tool pictures that fit. Each picture not\nattached becomes a note in its tool message naming the limit, for\nexample: "[A picture this tool returned is not attached: this request\nholds at most 12 pictures.]" (with the effective setting\'s value).\nA person\'s own pictures are never dropped; if they alone exceed a\nlimit, the request is a 400.\n\nAudio (`input_audio`, WAV or MP3) and files (`file`, PDF) are\ninline too: at most 10 MiB decoded each, and every attachment in\nthe request together -- images, audio and files -- at most\n11 MiB decoded, which is what fits in the 16 MiB JSON body once\nbase64 has grown it by a third. Remote URLs are never fetched, and a\n`file_id` is refused:\neach names a store this install does not have.\n',
+        min_length=1,
     )
-    table: list[EngineTableFit] | None = Field(
+
+
+class MessageContent(RootModel[str | MessageContent1 | None]):
+    root: str | MessageContent1 | None = Field(
+        ...,
+        description='Text, null for an assistant tool-call turn, or ordered content parts.\nImages ride on user messages and on tool results (the gateway carries\na tool\'s picture on the next user message). Audio and files ride on\nuser messages only.\n\nImages are inline PNG/JPEG only: the gateway\'s `maxImagesPerRequest`\nper request (12 by default, at most 64, counted across the whole\nconversation), 5 MiB decoded each, 10 MiB decoded total, 16 million\npixels each, maximum dimension 8192. The inference-driver enforces\nthe ceiling of 64; the gateway enforces the setting.\n\nTool pictures count toward these same limits. On all three gateway\ndoors (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), when\ntool pictures exceed the image count or decoded-byte limits, the\ngateway keeps the newest tool pictures that fit. Each picture not\nattached becomes a note in its tool message naming the limit, for\nexample: "[A picture this tool returned is not attached: this request\nholds at most 12 pictures.]" (with the effective setting\'s value).\nA person\'s own pictures are never dropped; if they alone exceed a\nlimit, the request is a 400.\n\nAudio (`input_audio`, WAV or MP3) and files (`file`, PDF) are\ninline too: at most 10 MiB decoded each, and every attachment in\nthe request together -- images, audio and files -- at most\n11 MiB decoded, which is what fits in the 16 MiB JSON body once\nbase64 has grown it by a third. Remote URLs are never fetched, and a\n`file_id` is refused:\neach names a store this install does not have.\n',
+    )
+
+
+class EligibilityEngine(BaseModel):
+    """
+    One engine as a node reported it, sent to the library to be judged
+    against. The caller sends what it holds (the console the picked
+    node's `GET /v1/engines`, the agent its own) so the library needs
+    no call to any agent.
+
+    """
+
+    engine: EngineKind
+    available: bool = Field(..., description='Installed and usable on that node now.')
+    installable: bool | None = Field(
+        False,
+        description='Not available, but this node could have it: Eugene can install\nit here, or the agent wrote an install command for this\nhardware. False for an engine that cannot run on this hardware.\n',
+    )
+    experimental: bool | None = False
+    accepts: list[ModelRequirement]
+    fit: EngineFitModel | None = Field(
         None,
-        description="`engine_table`: the engine's answer for each model it runs, on\nthe node that reported it.\n",
+        description='How this engine uses memory, as the node reported it\n(`EngineDescriptor.fit`, LS6). Absent: the engine has no fit\nmodel, and its fit is *not estimated*.\n',
+    )
+
+
+class EligibilityRequest(BaseModel):
+    models: list[str] | None = Field(
+        None,
+        description='Library model ids to judge. Absent means every model, unless\n`candidates` are sent: then none.\n',
+    )
+    candidates: list[EligibilityCandidate] | None = Field(
+        None,
+        description='Models not in the library yet, judged by their facts (LS2).\nAnswered after `models`, in the order sent.\n',
+    )
+    engines: list[EligibilityEngine]
+    fit: FitQuestion | None = Field(
+        None,
+        description="Ask for each engine's fit too (LS6): every verdict but `no`\nthen carries its engine's `fit`, and a model that fits no engine\nthat would run it is `not_here`. Absent: no fit is computed, and\nthe level is about engines alone, as before LS6.\n",
     )
 
 
@@ -4152,68 +4327,6 @@ class DriverInfo(BaseModel):
         description="Set when the driver could not build its engine from its\nconfiguration and so serves nothing: why, in the driver's own\nwords (the same text as `/healthz`'s `adapter_error`). Absent\nwhen the engine is built. The gateway reports it as the\ndriver's `error`, so a driver that answers but routes nothing\nsays why on the Inference page (2026-10-10: every Strata\ndriver came up degraded and showed only *no model reported*).\n",
     )
     version: str | None = Field(None, description='inference-driver semver.')
-
-
-class MessageContent1(
-    RootModel[
-        list[
-            TextContentPart | ImageContentPart | InputAudioContentPart | FileContentPart
-        ]
-    ]
-):
-    root: list[
-        TextContentPart | ImageContentPart | InputAudioContentPart | FileContentPart
-    ] = Field(
-        ...,
-        description='Text, null for an assistant tool-call turn, or ordered content parts.\nImages ride on user messages and on tool results (the gateway carries\na tool\'s picture on the next user message). Audio and files ride on\nuser messages only.\n\nImages are inline PNG/JPEG only: the gateway\'s `maxImagesPerRequest`\nper request (12 by default, at most 64, counted across the whole\nconversation), 5 MiB decoded each, 10 MiB decoded total, 16 million\npixels each, maximum dimension 8192. The inference-driver enforces\nthe ceiling of 64; the gateway enforces the setting.\n\nTool pictures count toward these same limits. On all three gateway\ndoors (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), when\ntool pictures exceed the image count or decoded-byte limits, the\ngateway keeps the newest tool pictures that fit. Each picture not\nattached becomes a note in its tool message naming the limit, for\nexample: "[A picture this tool returned is not attached: this request\nholds at most 12 pictures.]" (with the effective setting\'s value).\nA person\'s own pictures are never dropped; if they alone exceed a\nlimit, the request is a 400.\n\nAudio (`input_audio`, WAV or MP3) and files (`file`, PDF) are\ninline too: at most 10 MiB decoded each, and every attachment in\nthe request together -- images, audio and files -- at most\n11 MiB decoded, which is what fits in the 16 MiB JSON body once\nbase64 has grown it by a third. Remote URLs are never fetched, and a\n`file_id` is refused:\neach names a store this install does not have.\n',
-        min_length=1,
-    )
-
-
-class MessageContent(RootModel[str | MessageContent1 | None]):
-    root: str | MessageContent1 | None = Field(
-        ...,
-        description='Text, null for an assistant tool-call turn, or ordered content parts.\nImages ride on user messages and on tool results (the gateway carries\na tool\'s picture on the next user message). Audio and files ride on\nuser messages only.\n\nImages are inline PNG/JPEG only: the gateway\'s `maxImagesPerRequest`\nper request (12 by default, at most 64, counted across the whole\nconversation), 5 MiB decoded each, 10 MiB decoded total, 16 million\npixels each, maximum dimension 8192. The inference-driver enforces\nthe ceiling of 64; the gateway enforces the setting.\n\nTool pictures count toward these same limits. On all three gateway\ndoors (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), when\ntool pictures exceed the image count or decoded-byte limits, the\ngateway keeps the newest tool pictures that fit. Each picture not\nattached becomes a note in its tool message naming the limit, for\nexample: "[A picture this tool returned is not attached: this request\nholds at most 12 pictures.]" (with the effective setting\'s value).\nA person\'s own pictures are never dropped; if they alone exceed a\nlimit, the request is a 400.\n\nAudio (`input_audio`, WAV or MP3) and files (`file`, PDF) are\ninline too: at most 10 MiB decoded each, and every attachment in\nthe request together -- images, audio and files -- at most\n11 MiB decoded, which is what fits in the 16 MiB JSON body once\nbase64 has grown it by a third. Remote URLs are never fetched, and a\n`file_id` is refused:\neach names a store this install does not have.\n',
-    )
-
-
-class EligibilityEngine(BaseModel):
-    """
-    One engine as a node reported it, sent to the library to be judged
-    against. The caller sends what it holds (the console the picked
-    node's `GET /v1/engines`, the agent its own) so the library needs
-    no call to any agent.
-
-    """
-
-    engine: EngineKind
-    available: bool = Field(..., description='Installed and usable on that node now.')
-    installable: bool | None = Field(
-        False,
-        description='Not available, but this node could have it: Eugene can install\nit here, or the agent wrote an install command for this\nhardware. False for an engine that cannot run on this hardware.\n',
-    )
-    experimental: bool | None = False
-    accepts: list[ModelRequirement]
-    fit: EngineFitModel | None = Field(
-        None,
-        description='How this engine uses memory, as the node reported it\n(`EngineDescriptor.fit`, LS6). Absent: the engine has no fit\nmodel, and its fit is *not estimated*.\n',
-    )
-
-
-class EligibilityRequest(BaseModel):
-    models: list[str] | None = Field(
-        None,
-        description='Library model ids to judge. Absent means every model, unless\n`candidates` are sent: then none.\n',
-    )
-    candidates: list[EligibilityCandidate] | None = Field(
-        None,
-        description='Models not in the library yet, judged by their facts (LS2).\nAnswered after `models`, in the order sent.\n',
-    )
-    engines: list[EligibilityEngine]
-    fit: FitQuestion | None = Field(
-        None,
-        description="Ask for each engine's fit too (LS6): every verdict but `no`\nthen carries its engine's `fit`, and a model that fits no engine\nthat would run it is `not_here`. Absent: no fit is computed, and\nthe level is about engines alone, as before LS6.\n",
-    )
 
 
 class Message(BaseModel):

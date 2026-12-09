@@ -414,7 +414,40 @@ def _image_listing(backends: list[_Backend]) -> dict[str, Any]:
         "image_output_formats": union("outputFormats"),
         "image_min_references": min((c.minReferences or 0) if c is not None else 0 for c in caps),
         "image_max_references": largest("maxReferences"),
+        **_local_image_listing(caps),
     }
+
+
+def _local_image_listing(caps: list[ImageCapabilities | None]) -> dict[str, Any]:
+    """Row 67a-3: what a local image engine takes in `x_eugene_plexus.image`,
+    from the first backend that lists it; nothing for a cloud model."""
+    local = next((c.local for c in caps if c is not None and c.local is not None), None)
+    if local is None:
+        return {}
+    defaults = local.defaults
+    listing: dict[str, Any] = {
+        "defaults": {
+            key: value
+            for key, value in {
+                "negative_prompt": defaults.negativePrompt if defaults else None,
+                "steps": defaults.steps if defaults else None,
+                "cfg": defaults.cfg if defaults else None,
+                "sampler": defaults.sampler if defaults else None,
+                "scheduler": defaults.scheduler if defaults else None,
+                "strength": defaults.strength if defaults else None,
+                "width": defaults.width if defaults else None,
+                "height": defaults.height if defaults else None,
+            }.items()
+            if value is not None
+        },
+        "samplers": list(local.samplers or []),
+        "schedulers": list(local.schedulers or []),
+        "loras": bool(local.loras),
+        "progress": bool(local.progress),
+        "max_width": local.maxWidth,
+        "max_height": local.maxHeight,
+    }
+    return {"image_local": {k: v for k, v in listing.items() if v is not None}}
 
 
 def _locality(backends: list[_Backend]) -> ModelLocality:

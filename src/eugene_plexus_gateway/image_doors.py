@@ -39,10 +39,15 @@ from ._generated.driver_models import (
     GeneratedImage,
     ImageCapabilities,
     ImageData,
+    ImageProgress,
     ImageRequest,
     ImageResponse,
     ImageUsage,
+    LocalImageCapabilities,
+    LocalImageRequest,
+    LoraStackEntry,
 )
+from ._generated.driver_models import LoraStackMode as DriverLoraStackMode
 from ._generated.models import (
     ImageBackground,
     ImageEditJsonRequest,
@@ -51,7 +56,9 @@ from ._generated.models import (
     ImageModeration,
     ImageOutputFormat,
     ImageQuality,
+    ImageRequestExtension,
     ImageResponseFormat,
+    LocalImageSettings,
 )
 from .chat_contract import Refusal, TooLarge, _field_name, _most_specific
 
@@ -68,7 +75,8 @@ _NOT_OPENAI = {
     "which reaches every backend",
     "resolution": "is OpenRouter's own field, not OpenAI's; send size (WIDTHxHEIGHT), "
     "which reaches every backend",
-    "seed": "is not carried: it is OpenRouter's own field, not OpenAI's",
+    "seed": "is not carried: it is OpenRouter's own field, not OpenAI's. A local image "
+    "engine takes a seed as x_eugene_plexus.image.seed",
     "input_references": "is OpenRouter's own field; send the images to /v1/images/edits",
 }
 
@@ -126,6 +134,8 @@ class ImageAsk:
     partial_images: int | None = None
     references: tuple[Upload, ...] = field(default_factory=tuple)
     mask: Upload | None = None
+    #: Row 67a-3: `x_eugene_plexus.image`, for a local image engine only.
+    local: LocalImageSettings | None = None
 
     @property
     def event_prefix(self) -> str:
@@ -190,7 +200,19 @@ def parse_generation(raw: Any) -> ImageAsk:
         user=parsed.user,
         stream=parsed.stream is True,
         partial_images=parsed.partial_images,
+        local=_local(parsed.x_eugene_plexus, stream=parsed.stream is True),
     )
+
+
+def _local(extension: ImageRequestExtension | None, *, stream: bool) -> LocalImageSettings | None:
+    """`x_eugene_plexus.image`, checked where it can be without a model."""
+    local = extension.image if extension is not None else None
+    if local is not None and local.progress and not stream:
+        raise Refusal(
+            "x_eugene_plexus.image.progress",
+            "needs stream: true; progress arrives as events on the stream",
+        )
+    return local
 
 
 def _data_url(ref: Any, where: str) -> Upload:
@@ -244,6 +266,7 @@ def parse_edit_json(raw: Any) -> ImageAsk:
         partial_images=parsed.partial_images,
         references=tuple(references),
         mask=mask,
+        local=_local(parsed.x_eugene_plexus, stream=parsed.stream is True),
     )
 
 
@@ -268,6 +291,7 @@ _FORM_FIELDS = {
     "stream",
     "partial_images",
     "user",
+    "x_eugene_plexus",
     *_FORM_ENUMS,
 }
 
@@ -331,6 +355,18 @@ async def read_edit_form(form: Any) -> ImageAsk:
     if stream is not None and stream.lower() not in ("true", "false", "1", "0"):
         raise Refusal("stream", "must be true or false")
     named("response_format")  # checked, then ignored (P4-1)
+    streamed = stream is not None and stream.lower() in ("true", "1")
+    extension: ImageRequestExtension | None = None
+    raw_extension = text("x_eugene_plexus", limit=65536)
+    if raw_extension is not None:
+        try:
+            extension = ImageRequestExtension.model_validate(json.loads(raw_extension))
+        except ValueError:
+            raise Refusal(
+                "x_eugene_plexus",
+                "must be JSON text holding an object with image settings, as the JSON forms "
+                "take it",
+            ) from None
     return ImageAsk(
         door="edits",
         model=model,
@@ -344,10 +380,11 @@ async def read_edit_form(form: Any) -> ImageAsk:
         moderation=named("moderation"),
         user=text("user", limit=256),
         input_fidelity=named("input_fidelity"),
-        stream=stream is not None and stream.lower() in ("true", "1"),
+        stream=streamed,
         partial_images=whole("partial_images", 0, 3),
         references=tuple(references),
         mask=mask,
+        local=_local(extension, stream=streamed),
     )
 
 
@@ -362,6 +399,10 @@ def rules_out(caps: ImageCapabilities | None, ask: ImageAsk) -> tuple[str, str] 
     except the three that must be confirmed: `stream`, `mask`, and editing."""
     c = caps or ImageCapabilities()
     refs = len(ask.references)
+    if ask.local is not None:
+        local = _local_rules_out(c.local, ask.local)
+        if local is not None:
+            return local
     if ask.stream and not c.streaming:
         return "stream", "does not stream partial images"
     if ask.mask is not None and not c.mask:
@@ -387,7 +428,60 @@ def rules_out(caps: ImageCapabilities | None, ask: ImageAsk) -> tuple[str, str] 
     return None
 
 
-def to_driver(ask: ImageAsk, *, local_only: bool, request_id: Any) -> ImageRequest:
+def _local_rules_out(
+    caps: LocalImageCapabilities | None, local: LocalImageSettings
+) -> tuple[str, str] | None:
+    """Row 67a-3: `x_eugene_plexus.image` goes only to a local image engine,
+    and a sampler or scheduler only where the engine names it."""
+    if caps is None:
+        return (
+            "x_eugene_plexus.image",
+            "is for a local image engine (stable-diffusion.cpp); this model takes none of it",
+        )
+    if local.loras and not caps.loras:
+        return (
+            "x_eugene_plexus.image.loras",
+            "cannot be opened on the machine that runs this model yet: it does not know the "
+            "Library folders. Start the model again from the console",
+        )
+    for name, value, allowed in (
+        ("sampler", local.sampler, caps.samplers),
+        ("scheduler", local.scheduler, caps.schedulers),
+    ):
+        if value is not None and allowed and value not in allowed:
+            return (
+                f"x_eugene_plexus.image.{name}",
+                f"does not take {value}; it takes {', '.join(allowed)}",
+            )
+    return None
+
+
+def to_driver(
+    ask: ImageAsk,
+    *,
+    local_only: bool,
+    request_id: Any,
+    loras: list[LoraStackEntry] | None = None,
+) -> ImageRequest:
+    """The driver's request. `loras` are the request's LoRAs as Library
+    paths, each already found in the Library (`local_images.resolve_loras`)."""
+    local: LocalImageRequest | None = None
+    if ask.local is not None:
+        settings = ask.local
+        local = LocalImageRequest(
+            negativePrompt=settings.negative_prompt,
+            steps=settings.steps,
+            cfg=settings.cfg,
+            seed=settings.seed,
+            sampler=settings.sampler,
+            scheduler=settings.scheduler,
+            strength=settings.strength,
+            loras=loras or None,
+            loraMode=DriverLoraStackMode(_value(settings.lora_mode))
+            if settings.lora_mode is not None
+            else None,
+            progress=settings.progress or None,
+        )
     return ImageRequest(
         prompt=ask.prompt,
         n=ask.n,
@@ -403,6 +497,7 @@ def to_driver(ask: ImageAsk, *, local_only: bool, request_id: Any) -> ImageReque
         references=[u.as_data() for u in ask.references] or None,
         mask=ask.mask.as_data() if ask.mask is not None else None,
         partialImages=ask.partial_images if ask.stream else None,
+        local=local,
         localOnly=local_only,
         requestId=request_id,
     )
@@ -477,4 +572,24 @@ def stream_event(
         payload["usage"] = _usage(usage) or {}
         if routing is not None:
             payload["x_eugene_plexus"] = routing
+    return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n"
+
+
+def progress_event(progress: ImageProgress) -> str:
+    """Row 67a-3: one `x_eugene_plexus.progress` event, sent only to a stream
+    that asked for it. Its type is namespaced, so an OpenAI client skips it."""
+    fields = {
+        "stage": progress.stage,
+        "step": progress.step,
+        "steps": progress.steps,
+        "unit": progress.unit,
+        "sampling_pass": progress.samplingPass,
+        "elapsed_ms": progress.elapsedMs,
+        "queue_position": progress.queuePosition,
+    }
+    payload: dict[str, Any] = {
+        "type": "x_eugene_plexus.progress",
+        "created_at": int(time.time()),
+        "x_eugene_plexus": {"progress": {k: v for k, v in fields.items() if v is not None}},
+    }
     return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n"

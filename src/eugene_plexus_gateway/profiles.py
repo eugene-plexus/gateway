@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -24,6 +25,8 @@ from .library_cache import LibraryCache, failure_cause
 
 log = logging.getLogger(__name__)
 _MAX_ENTRIES = 256
+#: A Library item id: the first 16 hex characters of a SHA-256.
+_ITEM_ID = re.compile(r"[0-9a-f]{16}")
 _RETRY_SECONDS = 5.0
 
 
@@ -188,6 +191,26 @@ class ProfileDefaults:
                 )
             )
         return values
+
+    async def library_model(self, ref: str) -> dict[str, Any] | None:
+        """Row 67a-3: the Library item `ref` names, by its id (16 hex
+        characters) or its path; None when the Library has no such item.
+        Read live, never cached: a request's LoRA is checked as it is now.
+        Raises `httpx.HTTPError` when the Library cannot be asked."""
+        if _ITEM_ID.fullmatch(ref):
+            response = await self._client.get(f"{self._base}/v1/models/{quote(ref, safe='')}")
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            item = response.json()
+            return item if isinstance(item, dict) else None
+        response = await self._client.get(f"{self._base}/v1/models", params={"path": ref})
+        response.raise_for_status()
+        models = response.json().get("models")
+        if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
+            return None
+        found: dict[str, Any] = models[0]
+        return found
 
     async def aclose(self) -> None:
         pending = list(self._pending.values())

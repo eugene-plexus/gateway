@@ -2775,6 +2775,94 @@ class ImageStreamEvent(BaseModel):
     usage: ImagesUsage | None = None
 
 
+class LocalImageLora(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    file: str = Field(
+        ...,
+        description="The LoRA's Library path (`LibraryModel.path`) or its Library\nitem id (`LibraryModel.id`).\n",
+        max_length=4096,
+        min_length=1,
+    )
+    weight: float | None = Field(
+        1.0,
+        description='1.0 is full strength, 0 none; a negative weight is allowed.',
+        ge=-10.0,
+        le=10.0,
+    )
+
+
+class LoraStackMode(StrEnum):
+    """
+    * `add` — the request's LoRAs come after the profile's stack.
+    * `replace` — only the request's LoRAs apply; an empty list
+      applies none.
+
+    """
+
+    add = 'add'
+    replace = 'replace'
+
+
+class ImageProgressEventType(StrEnum):
+    x_eugene_plexus_progress = 'x_eugene_plexus.progress'
+
+
+class ImageProgress(BaseModel):
+    """
+    What the engine is doing now, as stable-diffusion.cpp reports it.
+    `step` of `steps` is the current pass, not the whole job: a new
+    image in a batch, or a second pass, starts again at 0.
+
+    """
+
+    stage: str = Field(
+        ...,
+        description="The engine's own stage name (`queued`, `waiting`, `preparing`,\n`conditioning`, `sampling`, `vae_decode`, `encoding`, ...). A\nclient shows a name it does not know as it is.\n",
+    )
+    step: int | None = Field(
+        None,
+        description='Units done in this stage. Null when the engine does not count them.',
+    )
+    steps: int | None = Field(
+        None, description='Units in this stage. Null when not known.'
+    )
+    unit: str | None = Field(
+        None, description='`steps` while sampling, `images` while encoding.'
+    )
+    sampling_pass: int | None = Field(
+        None,
+        description='The sampling pass in this job, from 1; 0 before sampling starts.',
+        ge=0,
+    )
+    elapsed_ms: int | None = Field(
+        None,
+        description='How long the engine has worked on this job, not counting the queue.',
+        ge=0,
+    )
+    queue_position: int | None = Field(
+        None, description="Jobs ahead of this one in the engine's queue.", ge=0
+    )
+
+
+class LocalImageDefaults(BaseModel):
+    """
+    The engine's defaults for the loaded model, from its recipe where
+    it has one. What a request that sets nothing gets.
+
+    """
+
+    negative_prompt: str | None = None
+    steps: int | None = None
+    cfg: float | None = None
+    sampler: str | None = None
+    scheduler: str | None = None
+    strength: float | None = None
+    width: int | None = None
+    height: int | None = None
+
+
 class VideoCreateRequest(BaseModel):
     """
     OpenAI's JSON video request (P5). Unknown fields are refused naming them.
@@ -5620,147 +5708,6 @@ class ModelListInfo(BaseModel):
     web_search: WebSearchAvailability | None = None
 
 
-class ModelRoutingInfo(BaseModel):
-    """
-    Namespaced extension: how this install serves the model. Present
-    so the UI can render the routing table straight off the standard
-    endpoint instead of needing a parallel admin call, and so an
-    operator can see that a name is backed by two replicas.
-
-    """
-
-    role: ModelRoleInfo | None = Field(
-        None,
-        description='Present on role:<name> entries only; absent on ordinary model entries.',
-    )
-    drivers: list[str] | None = Field(
-        None, description='Names of the inference-drivers currently serving this model.'
-    )
-    backends: list[BackendKind] | None = Field(
-        None, description='Distinct wire protocols behind this model.'
-    )
-    context_length: int | None = Field(
-        None,
-        description='Smallest context window among the serving backends — the\nhonest number, since a request may land on any of them.\n',
-    )
-    surfaces: list[Surface] | None = Field(
-        None,
-        description='Which surfaces this model can be sent to. `decisions` means\n`POST /v1/systemone`; a decision-only model lists nothing\nelse, and a chat request naming it is refused with the\ndoor\'s name. `speech` means `POST /v1/audio/speech` (P3a),\n`transcription` `POST /v1/audio/transcriptions` (P3b),\n`translation` `POST /v1/audio/translations` (P3-4), `image`\n`POST /v1/images/generations` and `/edits` (P4), `video`\n`POST /v1/videos` (P5), `moderation` `POST /v1/moderations`\n(P6), `completion` `POST /v1/completions` (P6), `rerank`\n`POST /v1/rerank` (MR6).\n\nOpenAI\'s own `/v1/models` does not say, which is why every\nRAG front-end makes you pick an embedding model from a\ndropdown of everything and discover your mistake as an\nerror. This install knows, because the driver determines it\nfrom the backend, so it says.\n\n**Embeddings and chat are disjoint on every engine measured.**\nAn Ollama runner started for chat refuses to embed and\n`nomic-embed-text` refuses to chat. A `llama-server` started\nwith `--embedding` answers `/v1/chat/completions` and\n`/v1/completions` with a 500, and one started without it\nanswers `/v1/embeddings` with a 501 naming the flag (builds\nb10948 and b11552, measured 2026-10-11). So a single-model\ndriver reports `embeddings` or `chat`, never both. Until\n2026-10-11 this text said `llama-server --embedding` "still\nserves chat perfectly well". That was recorded on 2026-09-12\nand had stopped reproducing by 2026-09-16 (b10948). The\nsurfaces are a list for other reasons: a chat model also\ncarries `completion` where a local engine continues raw text\nand `transcription` where its projector hears, and an\naccount\'s image-and-text model carries `image` beside `chat`.\n\n**Eugene starts a llama.cpp model as an embedder when the file\nis one (MR3, 2026-10-11).** The agent\'s adapter reads the\nGGUF header, or takes the runtime\'s `mode`\n(`RuntimeSpec.mode`), and adds `--embeddings` itself, so an\nembedding model started from the Library is listed here as\n`embeddings` and not `chat`. Until then this text said that\nnothing did: the adapter passed the model, host, port and\nalias, the profile\'s curated flags and its extra arguments,\nand an embedding model answered neither surface (501 on\n`/v1/embeddings`, 500 on chat, both measured on b10948 and\nb11552) and was listed here as `chat`.\n\n**A reranker is listed as `rerank` (MR6, 2026-10-12)**, and\nnothing else: its driver asks it to rerank before it asks\nanything else, and a reranker answers neither chat nor\nembeddings. Until then there was no `rerank` surface or door,\nand a reranker was listed as `chat`.\n\nEmpty means nothing serving this model would admit to either\nsurface, which is a backend that could not be reached rather\nthan a model that does nothing.\n',
-    )
-    image_input: bool | None = Field(
-        None,
-        description='At least one backend confirms image input for its loaded model.\nImage requests route only to those backends, including fallback.\nInline PNG/JPEG only; see MessageContent for request limits.\n',
-    )
-    audio_input: bool | None = Field(
-        None,
-        description='At least one backend confirms audio input for this model. A\nrequest carrying `input_audio` routes only to those backends,\nincluding fallback. Added 2026-09-28 (P2).\n',
-    )
-    fill_in_middle: bool | None = Field(
-        None,
-        description='At least one backend fills in the middle for this model (P6): a\n`/v1/completions` request with `suffix` routes only to those\nbackends, including fallback.\n',
-    )
-    file_input: bool | None = Field(
-        None,
-        description='At least one backend confirms file (PDF) input for this\nmodel, with the same routing rule. Added 2026-09-28 (P2).\n',
-    )
-    voices: list[str] | None = Field(
-        None,
-        description='For a `speech` model: the voices its provider lists, in the\nprovider\'s own ids (P3a). Absent when the provider does not say,\nwhich is not the same as having none -- any voice is passed\nthrough and an unknown one is the provider\'s 400 (P3-3).\n\n**When every backend that would speak the request lists its\nvoices, a voice none of them lists is refused before anything\nis sent** (400, `param: voice`), naming the listed ones: a\nprovider\'s own refusal named nothing (OpenRouter: *"Provider\nreturned 400"*, measured 2026-10-08). OpenAI\'s TTS models list\nthe voices measured for their family that day. Added\n2026-10-08 (Workbench media screens, M10).\n',
-    )
-    voice_names: dict[str, str] | None = Field(
-        None,
-        description="For a `speech` model: a display name for each voice in\n`voices` that its provider names, keyed by the voice's id\n(ElevenLabs: `21m00Tcm4TlvDq8ikWAM` is *Rachel*), from the\nbackends that list `voices`. A request still sends the id; a\nvoice with no name here is shown by its id. Absent when no\nbackend names any. Added 2026-10-08 (Workbench media screens:\nElevenLabs voices showed as ids).\n",
-    )
-    speech_formats: list[SpeechFormat] | None = Field(
-        None,
-        description='For a `speech` model: the formats every backend serving it can\ngive, `wav` included where it is made from `pcm`.\n',
-    )
-    image_streaming: bool | None = Field(
-        None,
-        description='For an `image` model: at least one backend streams partial\nimages. A request with `stream: true` routes only to those\n(P4-3).\n',
-    )
-    image_edits: bool | None = Field(
-        None,
-        description='For an `image` model: at least one backend takes reference\nimages, so `/v1/images/edits` can reach it.\n',
-    )
-    image_mask: bool | None = Field(
-        None,
-        description="For an `image` model: at least one backend honours `mask`\n(OpenAI's API only, measured).\n",
-    )
-    image_max_images: int | None = Field(
-        None,
-        description="For an `image` model: the largest `n` a request may ask for,\nacross the backends serving it. Null when any of them checks\n`n` itself (an OpenAI account's, whose API lists nothing per\nmodel), which is not the same as no limit: the backend's own\nrefusal is relayed. A larger `n` is refused before anything\nis sent. Added 2026-10-08 (Workbench media screens, so a form\ncan offer what the gateway would take).\n",
-        ge=1,
-    )
-    image_qualities: list[str] | None = Field(
-        None,
-        description='For an `image` model: the `quality` values its backends take.\nNull when any backend checks `quality` itself; empty when none\ntakes one. `auto` is always taken. Added 2026-10-08.\n',
-    )
-    image_backgrounds: list[str] | None = Field(
-        None,
-        description='For an `image` model, the `background` values taken, with the same null and empty as `image_qualities`. Added 2026-10-08.',
-    )
-    image_output_formats: list[str] | None = Field(
-        None,
-        description='For an `image` model, the `output_format` values taken, with the same null and empty as `image_qualities`. Added 2026-10-08.',
-    )
-    image_min_references: int | None = Field(
-        None,
-        description='For an `image` model: the fewest reference images some backend\nserving it needs. 1 for a model that only edits; 0 when one\nmakes images from a prompt alone. Added 2026-10-08.\n',
-        ge=0,
-    )
-    image_max_references: int | None = Field(
-        None,
-        description='For an `image` model: the most reference images some backend\nserving it takes; 0 cannot edit. Null when any backend checks\nthe count itself. Added 2026-10-08.\n',
-        ge=0,
-    )
-    locality: ModelLocality | None = None
-    video_durations: list[int] | None = Field(
-        None,
-        description='For a `video` model, the whole seconds its backends list (P5).',
-    )
-    video_sizes: list[str] | None = Field(
-        None, description='For a `video` model, the sizes its backends list.'
-    )
-    video_first_frame: bool | None = Field(
-        None,
-        description='For a `video` model, at least one backend takes an `input_reference`.',
-    )
-    provider_price: ProviderModelPrice | None = Field(
-        None,
-        description="Row 40: what the model's provider publishes for its tokens, as its\ndrivers report it (`DriverModel.price`), so the console can show it\nbeside the owner's rate. **Listed only when every backend serving\nthe model reports a price**, and the highest when they differ.\nAbsent for a local model and for a cloud model none of whose\ndrivers knows a price: *no price listed*, never free. The owner's\nrate, kept at the control root (`GET /v1/usage/prices`), wins over\nit when the root counts a request.\n",
-    )
-    video_prices: list[VideoPrice] | None = Field(
-        None,
-        description="For a `video` model: the provider's price list, as its driver\nreads it (OpenRouter's `pricing_skus`), so a client can say\nwhat a job will cost before it sends one. **Listed only when\nevery backend serving the model lists the same prices**: a\nrequest may land on any of them. Absent when none is listed\nor they differ, which a client says as *no price listed*,\nnever as free. Added 2026-10-08 (Workbench media screens,\n§6.4).\n\n**A request's price** is its seconds times the `second` line\nthat applies, plus each input image (a first frame) times the\n`input_image` line, and at least the `minimum` line. The\n`second` line that applies is one whose `sizes` holds the\nsize sent; failing that, one with no `resolution`. Lines that\nstill differ only by `audio` (whether sound is added is the\nprovider's default) or are left open by an unsent size give a\nrange, not one figure. A line whose `first_frame` disagrees\nwith the request does not apply.\n",
-    )
-    audio_output: bool | None = Field(
-        None,
-        description='At least one backend confirms this model answers with audio.\nA request with `modalities` including `audio` routes only to\nthose backends, including fallback. Added 2026-09-28 (P2b).\n',
-    )
-    tool_calling: bool | None = Field(
-        None,
-        description="Whether a request for this model may carry `tools`.\n\n**True only when every backend serving it can**, by the same\nreasoning as `context_length` above: a request may land on\nany of them, so the honest answer is the weakest one. A\nharness can read this and pick a model rather than discover\nthe limit as a 400 halfway through a task.\n\nA chat model's backend whose driver does not say counts as\none that can (2026-10-12, `docs/design/tools-assumed.md`):\ntools are assumed, and turned off only on evidence the\ndriver reports (`capabilities.toolCalling: false`). A model\nthat does not chat (embeddings, rerank, speech) is not one\nthat calls tools, and a request sending it tools is refused\nfor what it is, in the door's words for a model on the wrong\ndoor. The tools that come with a request that carries tools\n(`tool_choice`, `parallel_tool_calls`) are admitted for such a\nbackend whatever its `supportedSettings` says, since a driver\nthat reports nothing is not a no.\n",
-    )
-    web_search: bool | None = Field(
-        None,
-        description="Whether a web search can reach this model: at least one\nbackend serving it searches itself (its model lists\n`webSearchOptions`) or calls tools, so the gateway can run the\nsearch for it. Says nothing about the caller's key or whether\nthe install has a search account; that is\n`ModelList.x_eugene_plexus.web_search`. Added 2026-10-01 (C3).\nA backend whose driver does not say whether it calls tools\ncounts as one that does (2026-10-12).\n",
-    )
-    tiers: list[list[str]] | None = Field(
-        None,
-        description='The slot\'s tiers in priority order, each the driver names\nin it. One tier for an unconfigured model; more when a\n`modelSlots` entry adds targets.\n\n**An empty tier is kept.** Its index is the `tier` a\ncompletion reports, so dropping one renumbers every tier\nafter it and a fallback comes back claiming to be the\nprimary. A configured target with nothing serving it reads\nas `[]` here, which is also the diagnosis an operator\nwants: *you asked for `local-8b` and nothing serves it*.\n(This said "empty tiers are omitted" until 2026-09-19; it\nhad been untrue since the 2026-09-10 fix that made it so.)\n\nThe one tier that can be **absent** is the slot\'s own name,\nwhich is implicit rather than something the operator listed.\nIt is there whenever any node in the install declares a\nruntime under that name — a primary that is merely down is\nstill a primary — and gone for a purely virtual alias, where\nkeeping it would renumber the operator\'s own targets.\n',
-    )
-    ready_backends: int | None = Field(
-        None,
-        description='How many of those drivers can take a request right now — a\nreachable driver whose runtime is `ready`, or that follows\nno runtime. Zero with the model still listed means every\nruntime behind it is asleep and at least one will wake on\ndemand.\n',
-        ge=0,
-    )
-    on_demand: bool | None = Field(
-        None,
-        description='True when a request for this model may have to wait for a\nruntime to start — every eligible backend is `stopped` and\nat least one declared `startOnDemand`.\n',
-    )
-
-
 class SpeechRequest(BaseModel):
     """
     OpenAI's speech request (P3a). Unknown fields are refused naming them.
@@ -5863,63 +5810,6 @@ class ModerationResponse(BaseModel):
     results: list[ModerationResult]
 
 
-class ImageGenerationRequest(BaseModel):
-    """
-    OpenAI's image generation request (P4). Unknown fields are refused naming them.
-    """
-
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    model: str
-    prompt: str = Field(..., max_length=32000, min_length=1)
-    n: int | None = Field(None, ge=1, le=10)
-    size: str | None = Field(
-        None, description='`WIDTHxHEIGHT` or `auto`, carried as sent.', max_length=32
-    )
-    quality: ImageQuality | None = None
-    background: ImageBackground | None = None
-    output_format: ImageOutputFormat | None = None
-    output_compression: int | None = Field(None, ge=0, le=100)
-    moderation: ImageModeration | None = None
-    stream: bool | None = Field(
-        None, description='Routes only to a model that streams (P4-3).'
-    )
-    partial_images: int | None = Field(None, ge=0, le=3)
-    user: str | None = Field(None, max_length=256)
-    response_format: ImageResponseFormat | None = None
-    style: ImageStyle | None = None
-
-
-class ImageEditJsonRequest(BaseModel):
-    """
-    OpenAI's JSON edit form (P4). Unknown fields are refused naming them.
-    """
-
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    model: str
-    prompt: str = Field(..., max_length=32000, min_length=1)
-    images: list[ImageRef] = Field(..., max_length=16, min_length=1)
-    mask: ImageRef | None = None
-    input_fidelity: ImageInputFidelity | None = None
-    n: int | None = Field(None, ge=1, le=10)
-    size: str | None = Field(
-        None, description='`WIDTHxHEIGHT` or `auto`, carried as sent.', max_length=32
-    )
-    quality: ImageQuality | None = None
-    background: ImageBackground | None = None
-    output_format: ImageOutputFormat | None = None
-    output_compression: int | None = Field(None, ge=0, le=100)
-    moderation: ImageModeration | None = None
-    stream: bool | None = Field(
-        None, description='Routes only to a model that streams (P4-3).'
-    )
-    partial_images: int | None = Field(None, ge=0, le=3)
-    user: str | None = Field(None, max_length=256)
-
-
 class ImageEditForm(BaseModel):
     """
     OpenAI's multipart edit form, as its SDK sends it (P4). The images
@@ -5949,6 +5839,95 @@ class ImageEditForm(BaseModel):
     )
     partial_images: int | None = Field(None, ge=0, le=3)
     user: str | None = Field(None, max_length=256)
+    x_eugene_plexus: str | None = Field(
+        None,
+        description="An `ImageRequestExtension` as JSON text (row 67a-3), since a\nmultipart form has no objects. Read and checked as the JSON\nforms' field is.\n",
+        max_length=65536,
+    )
+
+
+class LocalImageSettings(BaseModel):
+    """
+    Settings for a local image engine (stable-diffusion.cpp), for one
+    request (row 67a-3). **The request routes only to a model whose
+    listing carries `x_eugene_plexus.image_local`**; where no model in
+    the slot has it, the 400 names `x_eugene_plexus.image`. A cloud
+    backend never sees these fields, and a top-level `seed` stays
+    refused (P4-4). A field left out takes the engine's default for
+    the loaded model (its recipe, listed in
+    `image_local.defaults`); with no field set the answer is what
+    the plain OpenAI body gives.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    negative_prompt: str | None = Field(
+        None, description='What the picture should not show.', max_length=32000
+    )
+    steps: int | None = Field(None, description='Sampling steps.', ge=1, le=500)
+    cfg: float | None = Field(
+        None,
+        description='How closely the picture follows the prompt (classifier-free guidance).',
+        ge=0.0,
+        le=100.0,
+    )
+    seed: int | None = Field(
+        None,
+        description='The same seed with the same settings gives the same picture on\nthe same engine build and machine. Left out, or -1, is a new\nrandom seed for each request.\n',
+        ge=-1,
+        le=4294967295,
+    )
+    sampler: str | None = Field(
+        None,
+        description="One of `image_local.samplers`, the engine's own names.",
+        pattern='^[A-Za-z0-9_+.-]{1,48}$',
+    )
+    scheduler: str | None = Field(
+        None,
+        description="One of `image_local.schedulers`, the engine's own names.",
+        pattern='^[A-Za-z0-9_+.-]{1,48}$',
+    )
+    strength: float | None = Field(
+        None,
+        description='For an edit that starts from the image: how far the result may\nmove from it, 0 none and 1 all the way.\n',
+        ge=0.0,
+        le=1.0,
+    )
+    loras: list[LocalImageLora] | None = Field(
+        None,
+        description="LoRAs for this request, in order, each with its weight. Each\nmust be a Library item whose kind is `lora`: anything else is\nrefused by name before the engine is asked. `lora_mode` says\nwhether they add to the model's profile stack or replace it.\n",
+        max_length=32,
+    )
+    lora_mode: LoraStackMode | None = 'add'
+    progress: bool | None = Field(
+        False,
+        description='With `stream: true`, the stream also carries\n`x_eugene_plexus.progress` events (`ImageProgressEvent`) while\nthe engine works. Refused without `stream: true`.\n',
+    )
+
+
+class ImageProgressExtension(BaseModel):
+    progress: ImageProgress
+
+
+class LocalImageOptions(BaseModel):
+    """
+    What a local image engine takes for `x_eugene_plexus.image`, read
+    from the loaded model (row 67a-3). The engine's own lists: no list
+    of ours.
+
+    """
+
+    defaults: LocalImageDefaults | None = None
+    samplers: list[str] | None = None
+    schedulers: list[str] | None = None
+    loras: bool | None = Field(None, description='Whether the request may name LoRAs.')
+    progress: bool | None = Field(
+        None, description='Whether a stream can carry progress events.'
+    )
+    max_width: int | None = None
+    max_height: int | None = None
 
 
 class Delta(BaseModel):
@@ -7220,50 +7199,148 @@ class ModelRoleDefinition(BaseModel):
     )
 
 
-class Model(BaseModel):
+class ModelRoutingInfo(BaseModel):
     """
-    One routable model, in OpenAI's shape plus one namespaced
-    extension. Unknown fields are ignored by OpenAI clients, which
-    is what makes it safe to answer "which of my backends is behind
-    this name" without breaking compatibility.
-
-    Gemini clients read name, displayName, supportedGenerationMethods and known token limits;
-    OpenAI clients retain id, object and the namespaced extension.
+    Namespaced extension: how this install serves the model. Present
+    so the UI can render the routing table straight off the standard
+    endpoint instead of needing a parallel admin call, and so an
+    operator can see that a name is backed by two replicas.
 
     """
 
-    id: str = Field(
-        ...,
-        description="What the client puts in `ChatCompletionRequest.model`. For a\nlocal runtime this is its `modelAlias`, which defaults to\nthe model's own filename — so the name a user sees is the\nname of the file they downloaded. For a provider account\nit is `<driver name>/<the provider's id>`\n(`openrouter/anthropic/claude-opus-5.5`, `ollama/qwen3:8b`),\nso two accounts never collide and one model through two\nproviders stays two ids.\n\nAn assigned model role is listed as `role:<ModelRole>`, with\nits role and label in `x_eugene_plexus.role`. It resolves\nthrough the role's model slot.\n\nListed only when a door serves one of the model's surfaces\n(P1-4): an account's speech, image, video and transcription\nmodels appear as their doors are built, under the ids they\nalready have.\n",
-    )
-    object: Literal['model']
-    created: int | None = Field(
-        None, description='Unix timestamp. Model file mtime for local models.'
-    )
-    owned_by: str | None = Field(
+    role: ModelRoleInfo | None = Field(
         None,
-        description='OpenAI sends an organisation here. We send `local` only when\nevery backend reports local inference, otherwise the provider\nkey when there is one, `mixed` for multiple providers, or\n`unknown` when no provider or local inference is confirmed.\n',
+        description='Present on role:<name> entries only; absent on ordinary model entries.',
     )
-    x_eugene_plexus: ModelRoutingInfo | None = None
-    name: str = Field(
-        ...,
-        description='models/<Eugene id or configured Gemini alias>; slashes in ids are preserved.',
+    drivers: list[str] | None = Field(
+        None, description='Names of the inference-drivers currently serving this model.'
     )
-    version: str | None = None
-    displayName: str | None = None
-    inputTokenLimit: int | None = Field(
+    backends: list[BackendKind] | None = Field(
+        None, description='Distinct wire protocols behind this model.'
+    )
+    context_length: int | None = Field(
         None,
-        description='Effective reported input limit; omitted when unknown, never guessed.',
+        description='Smallest context window among the serving backends — the\nhonest number, since a request may land on any of them.\n',
+    )
+    surfaces: list[Surface] | None = Field(
+        None,
+        description='Which surfaces this model can be sent to. `decisions` means\n`POST /v1/systemone`; a decision-only model lists nothing\nelse, and a chat request naming it is refused with the\ndoor\'s name. `speech` means `POST /v1/audio/speech` (P3a),\n`transcription` `POST /v1/audio/transcriptions` (P3b),\n`translation` `POST /v1/audio/translations` (P3-4), `image`\n`POST /v1/images/generations` and `/edits` (P4), `video`\n`POST /v1/videos` (P5), `moderation` `POST /v1/moderations`\n(P6), `completion` `POST /v1/completions` (P6), `rerank`\n`POST /v1/rerank` (MR6).\n\nOpenAI\'s own `/v1/models` does not say, which is why every\nRAG front-end makes you pick an embedding model from a\ndropdown of everything and discover your mistake as an\nerror. This install knows, because the driver determines it\nfrom the backend, so it says.\n\n**Embeddings and chat are disjoint on every engine measured.**\nAn Ollama runner started for chat refuses to embed and\n`nomic-embed-text` refuses to chat. A `llama-server` started\nwith `--embedding` answers `/v1/chat/completions` and\n`/v1/completions` with a 500, and one started without it\nanswers `/v1/embeddings` with a 501 naming the flag (builds\nb10948 and b11552, measured 2026-10-11). So a single-model\ndriver reports `embeddings` or `chat`, never both. Until\n2026-10-11 this text said `llama-server --embedding` "still\nserves chat perfectly well". That was recorded on 2026-09-12\nand had stopped reproducing by 2026-09-16 (b10948). The\nsurfaces are a list for other reasons: a chat model also\ncarries `completion` where a local engine continues raw text\nand `transcription` where its projector hears, and an\naccount\'s image-and-text model carries `image` beside `chat`.\n\n**Eugene starts a llama.cpp model as an embedder when the file\nis one (MR3, 2026-10-11).** The agent\'s adapter reads the\nGGUF header, or takes the runtime\'s `mode`\n(`RuntimeSpec.mode`), and adds `--embeddings` itself, so an\nembedding model started from the Library is listed here as\n`embeddings` and not `chat`. Until then this text said that\nnothing did: the adapter passed the model, host, port and\nalias, the profile\'s curated flags and its extra arguments,\nand an embedding model answered neither surface (501 on\n`/v1/embeddings`, 500 on chat, both measured on b10948 and\nb11552) and was listed here as `chat`.\n\n**A reranker is listed as `rerank` (MR6, 2026-10-12)**, and\nnothing else: its driver asks it to rerank before it asks\nanything else, and a reranker answers neither chat nor\nembeddings. Until then there was no `rerank` surface or door,\nand a reranker was listed as `chat`.\n\nEmpty means nothing serving this model would admit to either\nsurface, which is a backend that could not be reached rather\nthan a model that does nothing.\n',
+    )
+    image_input: bool | None = Field(
+        None,
+        description='At least one backend confirms image input for its loaded model.\nImage requests route only to those backends, including fallback.\nInline PNG/JPEG only; see MessageContent for request limits.\n',
+    )
+    audio_input: bool | None = Field(
+        None,
+        description='At least one backend confirms audio input for this model. A\nrequest carrying `input_audio` routes only to those backends,\nincluding fallback. Added 2026-09-28 (P2).\n',
+    )
+    fill_in_middle: bool | None = Field(
+        None,
+        description='At least one backend fills in the middle for this model (P6): a\n`/v1/completions` request with `suffix` routes only to those\nbackends, including fallback.\n',
+    )
+    file_input: bool | None = Field(
+        None,
+        description='At least one backend confirms file (PDF) input for this\nmodel, with the same routing rule. Added 2026-09-28 (P2).\n',
+    )
+    voices: list[str] | None = Field(
+        None,
+        description='For a `speech` model: the voices its provider lists, in the\nprovider\'s own ids (P3a). Absent when the provider does not say,\nwhich is not the same as having none -- any voice is passed\nthrough and an unknown one is the provider\'s 400 (P3-3).\n\n**When every backend that would speak the request lists its\nvoices, a voice none of them lists is refused before anything\nis sent** (400, `param: voice`), naming the listed ones: a\nprovider\'s own refusal named nothing (OpenRouter: *"Provider\nreturned 400"*, measured 2026-10-08). OpenAI\'s TTS models list\nthe voices measured for their family that day. Added\n2026-10-08 (Workbench media screens, M10).\n',
+    )
+    voice_names: dict[str, str] | None = Field(
+        None,
+        description="For a `speech` model: a display name for each voice in\n`voices` that its provider names, keyed by the voice's id\n(ElevenLabs: `21m00Tcm4TlvDq8ikWAM` is *Rachel*), from the\nbackends that list `voices`. A request still sends the id; a\nvoice with no name here is shown by its id. Absent when no\nbackend names any. Added 2026-10-08 (Workbench media screens:\nElevenLabs voices showed as ids).\n",
+    )
+    speech_formats: list[SpeechFormat] | None = Field(
+        None,
+        description='For a `speech` model: the formats every backend serving it can\ngive, `wav` included where it is made from `pcm`.\n',
+    )
+    image_streaming: bool | None = Field(
+        None,
+        description='For an `image` model: at least one backend streams partial\nimages. A request with `stream: true` routes only to those\n(P4-3).\n',
+    )
+    image_edits: bool | None = Field(
+        None,
+        description='For an `image` model: at least one backend takes reference\nimages, so `/v1/images/edits` can reach it.\n',
+    )
+    image_mask: bool | None = Field(
+        None,
+        description="For an `image` model: at least one backend honours `mask`\n(OpenAI's API only, measured).\n",
+    )
+    image_max_images: int | None = Field(
+        None,
+        description="For an `image` model: the largest `n` a request may ask for,\nacross the backends serving it. Null when any of them checks\n`n` itself (an OpenAI account's, whose API lists nothing per\nmodel), which is not the same as no limit: the backend's own\nrefusal is relayed. A larger `n` is refused before anything\nis sent. Added 2026-10-08 (Workbench media screens, so a form\ncan offer what the gateway would take).\n",
         ge=1,
     )
-    outputTokenLimit: int | None = Field(
+    image_qualities: list[str] | None = Field(
         None,
-        description='Effective reported output limit; omitted when unknown, never guessed.',
-        ge=1,
+        description='For an `image` model: the `quality` values its backends take.\nNull when any backend checks `quality` itself; empty when none\ntakes one. `auto` is always taken. Added 2026-10-08.\n',
     )
-    supportedGenerationMethods: list[str] = Field(
-        ...,
-        description='Door methods the serving path reports, such as generateContent, streamGenerateContent\nand countTokens. Unknown capability is not a refusal; requests may still try it.',
+    image_backgrounds: list[str] | None = Field(
+        None,
+        description='For an `image` model, the `background` values taken, with the same null and empty as `image_qualities`. Added 2026-10-08.',
+    )
+    image_output_formats: list[str] | None = Field(
+        None,
+        description='For an `image` model, the `output_format` values taken, with the same null and empty as `image_qualities`. Added 2026-10-08.',
+    )
+    image_min_references: int | None = Field(
+        None,
+        description='For an `image` model: the fewest reference images some backend\nserving it needs. 1 for a model that only edits; 0 when one\nmakes images from a prompt alone. Added 2026-10-08.\n',
+        ge=0,
+    )
+    image_max_references: int | None = Field(
+        None,
+        description='For an `image` model: the most reference images some backend\nserving it takes; 0 cannot edit. Null when any backend checks\nthe count itself. Added 2026-10-08.\n',
+        ge=0,
+    )
+    image_local: LocalImageOptions | None = Field(
+        None,
+        description="For an `image` model on a local engine: what\n`x_eugene_plexus.image` takes and the loaded model's defaults\n(row 67a-3). Absent for a cloud model, which takes none of it.\nFrom the first local backend that lists it.\n",
+    )
+    locality: ModelLocality | None = None
+    video_durations: list[int] | None = Field(
+        None,
+        description='For a `video` model, the whole seconds its backends list (P5).',
+    )
+    video_sizes: list[str] | None = Field(
+        None, description='For a `video` model, the sizes its backends list.'
+    )
+    video_first_frame: bool | None = Field(
+        None,
+        description='For a `video` model, at least one backend takes an `input_reference`.',
+    )
+    provider_price: ProviderModelPrice | None = Field(
+        None,
+        description="Row 40: what the model's provider publishes for its tokens, as its\ndrivers report it (`DriverModel.price`), so the console can show it\nbeside the owner's rate. **Listed only when every backend serving\nthe model reports a price**, and the highest when they differ.\nAbsent for a local model and for a cloud model none of whose\ndrivers knows a price: *no price listed*, never free. The owner's\nrate, kept at the control root (`GET /v1/usage/prices`), wins over\nit when the root counts a request.\n",
+    )
+    video_prices: list[VideoPrice] | None = Field(
+        None,
+        description="For a `video` model: the provider's price list, as its driver\nreads it (OpenRouter's `pricing_skus`), so a client can say\nwhat a job will cost before it sends one. **Listed only when\nevery backend serving the model lists the same prices**: a\nrequest may land on any of them. Absent when none is listed\nor they differ, which a client says as *no price listed*,\nnever as free. Added 2026-10-08 (Workbench media screens,\n§6.4).\n\n**A request's price** is its seconds times the `second` line\nthat applies, plus each input image (a first frame) times the\n`input_image` line, and at least the `minimum` line. The\n`second` line that applies is one whose `sizes` holds the\nsize sent; failing that, one with no `resolution`. Lines that\nstill differ only by `audio` (whether sound is added is the\nprovider's default) or are left open by an unsent size give a\nrange, not one figure. A line whose `first_frame` disagrees\nwith the request does not apply.\n",
+    )
+    audio_output: bool | None = Field(
+        None,
+        description='At least one backend confirms this model answers with audio.\nA request with `modalities` including `audio` routes only to\nthose backends, including fallback. Added 2026-09-28 (P2b).\n',
+    )
+    tool_calling: bool | None = Field(
+        None,
+        description="Whether a request for this model may carry `tools`.\n\n**True only when every backend serving it can**, by the same\nreasoning as `context_length` above: a request may land on\nany of them, so the honest answer is the weakest one. A\nharness can read this and pick a model rather than discover\nthe limit as a 400 halfway through a task.\n\nA chat model's backend whose driver does not say counts as\none that can (2026-10-12, `docs/design/tools-assumed.md`):\ntools are assumed, and turned off only on evidence the\ndriver reports (`capabilities.toolCalling: false`). A model\nthat does not chat (embeddings, rerank, speech) is not one\nthat calls tools, and a request sending it tools is refused\nfor what it is, in the door's words for a model on the wrong\ndoor. The tools that come with a request that carries tools\n(`tool_choice`, `parallel_tool_calls`) are admitted for such a\nbackend whatever its `supportedSettings` says, since a driver\nthat reports nothing is not a no.\n",
+    )
+    web_search: bool | None = Field(
+        None,
+        description="Whether a web search can reach this model: at least one\nbackend serving it searches itself (its model lists\n`webSearchOptions`) or calls tools, so the gateway can run the\nsearch for it. Says nothing about the caller's key or whether\nthe install has a search account; that is\n`ModelList.x_eugene_plexus.web_search`. Added 2026-10-01 (C3).\nA backend whose driver does not say whether it calls tools\ncounts as one that does (2026-10-12).\n",
+    )
+    tiers: list[list[str]] | None = Field(
+        None,
+        description='The slot\'s tiers in priority order, each the driver names\nin it. One tier for an unconfigured model; more when a\n`modelSlots` entry adds targets.\n\n**An empty tier is kept.** Its index is the `tier` a\ncompletion reports, so dropping one renumbers every tier\nafter it and a fallback comes back claiming to be the\nprimary. A configured target with nothing serving it reads\nas `[]` here, which is also the diagnosis an operator\nwants: *you asked for `local-8b` and nothing serves it*.\n(This said "empty tiers are omitted" until 2026-09-19; it\nhad been untrue since the 2026-09-10 fix that made it so.)\n\nThe one tier that can be **absent** is the slot\'s own name,\nwhich is implicit rather than something the operator listed.\nIt is there whenever any node in the install declares a\nruntime under that name — a primary that is merely down is\nstill a primary — and gone for a purely virtual alias, where\nkeeping it would renumber the operator\'s own targets.\n',
+    )
+    ready_backends: int | None = Field(
+        None,
+        description='How many of those drivers can take a request right now — a\nreachable driver whose runtime is `ready`, or that follows\nno runtime. Zero with the model still listed means every\nruntime behind it is asleep and at least one will wake on\ndemand.\n',
+        ge=0,
+    )
+    on_demand: bool | None = Field(
+        None,
+        description='True when a request for this model may have to wait for a\nruntime to start — every eligible backend is `stopped` and\nat least one declared `startOnDemand`.\n',
     )
 
 
@@ -7277,6 +7354,32 @@ class ModerationParts(RootModel[list[ModerationInputPart]]):
         description='One input of text and an image, with one result.',
         min_length=1,
     )
+
+
+class ImageRequestExtension(BaseModel):
+    """
+    Eugene's own fields on an images request (row 67a-3). OpenAI
+    clients never send it, so the plain OpenAI body works unchanged.
+
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    image: LocalImageSettings | None = None
+
+
+class ImageProgressEvent(BaseModel):
+    """
+    One SSE event of a streamed images request that asked for
+    `x_eugene_plexus.image.progress` (row 67a-3). Not an OpenAI event:
+    its type is namespaced, so a client that does not know it skips it.
+
+    """
+
+    type: ImageProgressEventType
+    created_at: int
+    x_eugene_plexus: ImageProgressExtension
 
 
 class ChatCompletionChunkChoice(BaseModel):
@@ -7739,16 +7842,50 @@ class ModelRoleList(BaseModel):
     )
 
 
-class ModelList(BaseModel):
-    object: Literal['list']
-    data: list[Model]
-    x_eugene_plexus: ModelListInfo | None = None
-    models: list[GeminiModel] = Field(
+class Model(BaseModel):
+    """
+    One routable model, in OpenAI's shape plus one namespaced
+    extension. Unknown fields are ignored by OpenAI clients, which
+    is what makes it safe to answer "which of my backends is behind
+    this name" without breaking compatibility.
+
+    Gemini clients read name, displayName, supportedGenerationMethods and known token limits;
+    OpenAI clients retain id, object and the namespaced extension.
+
+    """
+
+    id: str = Field(
         ...,
-        description='Gemini projection of this same page; existing OpenAI clients continue reading data.',
+        description="What the client puts in `ChatCompletionRequest.model`. For a\nlocal runtime this is its `modelAlias`, which defaults to\nthe model's own filename — so the name a user sees is the\nname of the file they downloaded. For a provider account\nit is `<driver name>/<the provider's id>`\n(`openrouter/anthropic/claude-opus-5.5`, `ollama/qwen3:8b`),\nso two accounts never collide and one model through two\nproviders stays two ids.\n\nAn assigned model role is listed as `role:<ModelRole>`, with\nits role and label in `x_eugene_plexus.role`. It resolves\nthrough the role's model slot.\n\nListed only when a door serves one of the model's surfaces\n(P1-4): an account's speech, image, video and transcription\nmodels appear as their doors are built, under the ids they\nalready have.\n",
     )
-    nextPageToken: str | None = Field(
-        None, description='Opaque token for the next page; omitted on the last page.'
+    object: Literal['model']
+    created: int | None = Field(
+        None, description='Unix timestamp. Model file mtime for local models.'
+    )
+    owned_by: str | None = Field(
+        None,
+        description='OpenAI sends an organisation here. We send `local` only when\nevery backend reports local inference, otherwise the provider\nkey when there is one, `mixed` for multiple providers, or\n`unknown` when no provider or local inference is confirmed.\n',
+    )
+    x_eugene_plexus: ModelRoutingInfo | None = None
+    name: str = Field(
+        ...,
+        description='models/<Eugene id or configured Gemini alias>; slashes in ids are preserved.',
+    )
+    version: str | None = None
+    displayName: str | None = None
+    inputTokenLimit: int | None = Field(
+        None,
+        description='Effective reported input limit; omitted when unknown, never guessed.',
+        ge=1,
+    )
+    outputTokenLimit: int | None = Field(
+        None,
+        description='Effective reported output limit; omitted when unknown, never guessed.',
+        ge=1,
+    )
+    supportedGenerationMethods: list[str] = Field(
+        ...,
+        description='Door methods the serving path reports, such as generateContent, streamGenerateContent\nand countTokens. Unknown capability is not a refusal; requests may still try it.',
     )
 
 
@@ -7790,6 +7927,65 @@ class ModerationRequest(BaseModel):
         ...,
         description="A string, an array of strings, or an array of parts. Every piece\nis a named schema: an inline array here was generated as `Input`\nand renamed the embeddings request's `Input` to `Input2`.\n",
     )
+
+
+class ImageGenerationRequest(BaseModel):
+    """
+    OpenAI's image generation request (P4). Unknown fields are refused naming them.
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    model: str
+    prompt: str = Field(..., max_length=32000, min_length=1)
+    n: int | None = Field(None, ge=1, le=10)
+    size: str | None = Field(
+        None, description='`WIDTHxHEIGHT` or `auto`, carried as sent.', max_length=32
+    )
+    quality: ImageQuality | None = None
+    background: ImageBackground | None = None
+    output_format: ImageOutputFormat | None = None
+    output_compression: int | None = Field(None, ge=0, le=100)
+    moderation: ImageModeration | None = None
+    stream: bool | None = Field(
+        None, description='Routes only to a model that streams (P4-3).'
+    )
+    partial_images: int | None = Field(None, ge=0, le=3)
+    user: str | None = Field(None, max_length=256)
+    response_format: ImageResponseFormat | None = None
+    style: ImageStyle | None = None
+    x_eugene_plexus: ImageRequestExtension | None = None
+
+
+class ImageEditJsonRequest(BaseModel):
+    """
+    OpenAI's JSON edit form (P4). Unknown fields are refused naming them.
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    model: str
+    prompt: str = Field(..., max_length=32000, min_length=1)
+    images: list[ImageRef] = Field(..., max_length=16, min_length=1)
+    mask: ImageRef | None = None
+    input_fidelity: ImageInputFidelity | None = None
+    n: int | None = Field(None, ge=1, le=10)
+    size: str | None = Field(
+        None, description='`WIDTHxHEIGHT` or `auto`, carried as sent.', max_length=32
+    )
+    quality: ImageQuality | None = None
+    background: ImageBackground | None = None
+    output_format: ImageOutputFormat | None = None
+    output_compression: int | None = Field(None, ge=0, le=100)
+    moderation: ImageModeration | None = None
+    stream: bool | None = Field(
+        None, description='Routes only to a model that streams (P4-3).'
+    )
+    partial_images: int | None = Field(None, ge=0, le=3)
+    user: str | None = Field(None, max_length=256)
+    x_eugene_plexus: ImageRequestExtension | None = None
 
 
 class ImagesResponse(BaseModel):
@@ -7922,6 +8118,19 @@ class EligibilityRequest(BaseModel):
     fit: FitQuestion | None = Field(
         None,
         description="Ask for each engine's fit too (LS6): every verdict but `no`\nthen carries its engine's `fit`, and a model that fits no engine\nthat would run it is `not_here`. Absent: no fit is computed, and\nthe level is about engines alone, as before LS6.\n",
+    )
+
+
+class ModelList(BaseModel):
+    object: Literal['list']
+    data: list[Model]
+    x_eugene_plexus: ModelListInfo | None = None
+    models: list[GeminiModel] = Field(
+        ...,
+        description='Gemini projection of this same page; existing OpenAI clients continue reading data.',
+    )
+    nextPageToken: str | None = Field(
+        None, description='Opaque token for the next page; omitted on the last page.'
     )
 
 

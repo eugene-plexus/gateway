@@ -352,7 +352,9 @@ def test_the_listing_names_the_settings_the_door_enforces(settings: Settings) ->
         assert oai[field] is None, field
     # A chat model is told nothing about images, not "takes none".
     image_fields = [k for k in flux if k.startswith("image_") and k != "image_input"]
-    assert len(image_fields) == 9, image_fields
+    # Row 67a-3 added `image_local`, null for every model not on a local engine.
+    assert len(image_fields) == 10, image_fields
+    assert flux["image_local"] is None
     assert [k for k in image_fields if models["qwen"].get(k) is not None] == []
 
 

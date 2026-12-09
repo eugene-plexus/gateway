@@ -37,6 +37,7 @@ from ._generated.driver_models import (
     GenerateRequest,
     GenerateResponse,
     ImagePartial,
+    ImageProgress,
     ImageRequest,
     ImageResponse,
     ModerateRequest,
@@ -275,7 +276,7 @@ class DriverClient(Protocol):
     async def image(self, request: ImageRequest) -> ImageResponse: ...
     def image_stream(
         self, request: ImageRequest
-    ) -> AsyncGenerator[ImagePartial | ImageResponse, None]: ...
+    ) -> AsyncGenerator[ImagePartial | ImageProgress | ImageResponse, None]: ...
     async def video(self, request: VideoRequest) -> VideoJob: ...
     async def aclose(self) -> None: ...
 
@@ -582,7 +583,7 @@ class HttpDriverClient:
 
     async def image_stream(
         self, request: ImageRequest
-    ) -> AsyncGenerator[ImagePartial | ImageResponse, None]:
+    ) -> AsyncGenerator[ImagePartial | ImageProgress | ImageResponse, None]:
         """The driver's `/v1/image/stream` (P4): `partial` events, then
         `done`. A non-200 and an `error` event are `DriverError`s, so a
         failure before the first event cascades as a failed POST does."""
@@ -629,6 +630,9 @@ class HttpDriverClient:
                         )
                     if event_name == "partial":
                         yield ImagePartial.model_validate(parsed)
+                    elif event_name == "progress":
+                        # Row 67a-3: a local image engine's job progress.
+                        yield ImageProgress.model_validate(parsed)
                     elif event_name == "done":
                         yield ImageResponse.model_validate(parsed)
                         return
@@ -1015,7 +1019,7 @@ class BoundClient:
 
     async def image_stream(
         self, request: ImageRequest
-    ) -> AsyncGenerator[ImagePartial | ImageResponse, None]:
+    ) -> AsyncGenerator[ImagePartial | ImageProgress | ImageResponse, None]:
         events = self._inner.image_stream(self._bind(request))
         try:
             async for item in events:
@@ -1639,7 +1643,7 @@ class TieredClient:
 
     async def image_stream(
         self, request: ImageRequest
-    ) -> AsyncGenerator[ImagePartial | ImageResponse, None]:
+    ) -> AsyncGenerator[ImagePartial | ImageProgress | ImageResponse, None]:
         stream = Executor(self).stream(
             "image stream", lambda candidate: candidate.image_stream(request)
         )

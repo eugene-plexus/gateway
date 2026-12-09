@@ -13,9 +13,18 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from ... import admission, anthropic, chat_contract, fair_queue, image_doors, video_doors
+from ... import (
+    admission,
+    anthropic,
+    chat_contract,
+    fair_queue,
+    image_doors,
+    local_images,
+    video_doors,
+)
 from ..._generated.driver_models import (
     ImagePartial,
+    ImageProgress,
     ImageRequest,
     ImageResponse,
     SpeakRequest,
@@ -589,6 +598,15 @@ async def _serve_images(request: Request, ask: image_doors.ImageAsk) -> Any:
     if refused is not None:
         field, message = refused
         return _error(code=400, message=message, error_type="invalid_request_error", param=field)
+    # Row 67a-3: a request's LoRAs are Library LoRAs, found before anything is sent.
+    try:
+        loras = await local_images.resolve_loras(
+            getattr(request.app.state, "profile_defaults", None), ask.local
+        )
+    except chat_contract.Refusal as exc:
+        return _image_refused(exc)
+    except local_images.LibraryUnavailable as exc:
+        return _error(code=503, message=str(exc), error_type="service_unavailable")
     client = table.pick_image(resolution, ask)
     if client is None and await table.refresh_if_stale():
         resolution = await admission.permitted(table.resolve(ask.model))
@@ -607,7 +625,7 @@ async def _serve_images(request: Request, ask: image_doors.ImageAsk) -> Any:
         client.authorize_attempt = admission.before_attempt
 
     driver_request = image_doors.to_driver(
-        ask, local_only=admission.local_only(), request_id=admission.request_id()
+        ask, local_only=admission.local_only(), request_id=admission.request_id(), loras=loras
     )
     rec = _Recording(metrics=_metrics(request), started=time.perf_counter(), streamed=ask.stream)
     if ask.stream:
@@ -769,10 +787,14 @@ async def _stream_images(
 
         async def sse() -> AsyncIterator[str]:
             result: ImageResponse | None = None
-            item: ImagePartial | ImageResponse | None = first
+            item: ImagePartial | ImageProgress | ImageResponse | None = first
             try:
                 while item is not None:
-                    if isinstance(item, ImagePartial):
+                    if isinstance(item, ImageProgress):
+                        # Row 67a-3: only a stream that asked for it hears it.
+                        if ask.local is not None and ask.local.progress:
+                            yield image_doors.progress_event(item)
+                    elif isinstance(item, ImagePartial):
                         yield image_doors.stream_event(
                             ask, "partial_image", item.image, index=item.index
                         )
