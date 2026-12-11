@@ -475,3 +475,20 @@ def test_an_older_store_is_named_when_it_cannot_do_what_this_gateway_asks(setup,
         done = c.post(path, headers={"x-goog-upload-command": "upload, finalize"}, content=b"abc")
         assert done.status_code == 503, done.text
         assert "older than this gateway" in done.json()["error"]["message"]
+
+
+def test_a_delete_still_reaches_the_store_when_the_look_before_it_finds_nothing(
+    setup, gstore
+) -> None:
+    """The look at a file before deleting it only keeps a cache safe. The store owns who may
+    delete what: an id the look cannot see is still the store's to answer (an isolation check
+    that breaks the store's delete must be able to see the delete)."""
+    app, *_ = setup
+    counting = _Counting(app.state.store_transport)
+    app.state.store_transport = counting
+    ident = "file-" + "d" * 24
+    with TestClient(app) as c:
+        refused = c.delete(f"/v1/files/{ident}", headers=_bearer(setup))
+        assert refused.status_code == 404
+    deletes = [call for call in counting.calls if call.startswith("DELETE ")]
+    assert deletes == [f"DELETE /api/proxy/store/v1/files/{ident}"], counting.calls

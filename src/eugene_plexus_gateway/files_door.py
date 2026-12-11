@@ -547,9 +547,14 @@ async def delete_file(request: Request, file_id: str) -> Response:
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         try:
             # A Gemini cache is a store file this door must not remove: look before deleting.
-            _not_a_cache(
-                await _store(request).call("GET", f"/v1/files/{_safe(file_id)}", owner), file_id
-            )
+            # The look only protects a cache; what the owner may delete is the store's to say,
+            # so an id the look cannot see still goes to the store.
+            try:
+                seen = await _store(request).call("GET", f"/v1/files/{_safe(file_id)}", owner)
+            except StoreRefusal:
+                seen = None
+            if seen is not None:
+                _not_a_cache(seen, file_id)
             gone = await _store(request).call("DELETE", f"/v1/files/{_safe(file_id)}", owner)
         except StoreRefusal as exc:
             raise _refused(exc, kind="file", ident=file_id) from exc
