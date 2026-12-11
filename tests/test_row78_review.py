@@ -492,3 +492,111 @@ def test_a_delete_still_reaches_the_store_when_the_look_before_it_finds_nothing(
         assert refused.status_code == 404
     deletes = [call for call in counting.calls if call.startswith("DELETE ")]
     assert deletes == [f"DELETE /api/proxy/store/v1/files/{ident}"], counting.calls
+
+
+# --------------------------------------------------------------------------- #
+# The re-review: the signing key, every refusal's index, a finalize after the file is gone
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [b"", b"\n", b"ab" * 8, b"zz" * 32, b"not hex at all", b"\xff\xfe", ("ab" * 33).encode()],
+)
+def test_a_signing_key_that_is_not_32_bytes_of_hex_is_made_again(tmp_path, stored, caplog) -> None:
+    from eugene_plexus_gateway import gemini_files
+
+    path = tmp_path / "gemini-uploads.key"
+    token = gemini_files.UploadAddresses(tmp_path / "other.key").issue(
+        "upload_" + "a" * 24, "key:k"
+    )
+    path.write_bytes(stored)
+    with caplog.at_level("WARNING"):
+        addresses = gemini_files.UploadAddresses(path)
+        fresh = addresses.issue("upload_" + "a" * 24, "key:k")
+    assert addresses.read(fresh) == ("upload_" + "a" * 24, "key:k")
+    # An address signed under the key that was there is "not found", not a 500.
+    assert addresses.read(token) is None
+    assert len(bytes.fromhex(path.read_text(encoding="ascii").strip())) == 32
+    lines = [r.getMessage() for r in caplog.records if path.name in r.getMessage()]
+    assert len(lines) == 1, caplog.text
+
+
+def test_an_address_from_a_replaced_key_answers_start_again(setup, gstore) -> None:
+    app, *_ = setup
+    key = _key(setup)
+    with TestClient(app) as c:
+        path = _start(c, key)
+        gemini_keyfile = app.state.gemini_upload_addresses._path
+        gemini_keyfile.write_text("not a key", encoding="ascii")
+        app.state.gemini_upload_addresses._key = None
+        refused = c.post(path, headers={"x-goog-upload-command": "upload, finalize"}, content=b"a")
+        assert refused.status_code == 404, refused.text
+        assert "start" in refused.json()["error"]["message"].lower()
+
+
+@pytest.mark.parametrize(
+    ("contents", "bad"),
+    [
+        ([5], 0),
+        ([{"parts": [{"text": "ok"}]}, 5], 1),
+        (["x"], 0),
+        ([{"parts": [{"surprise": 1}]}], 0),
+        ([{"parts": [{"text": "ok"}]}, {"parts": [{"surprise": 1}]}], 1),
+        ([{"parts": 3}], 0),
+    ],
+)
+def test_every_refusal_names_the_requests_own_index(setup, gstore, contents, bad) -> None:
+    app, *_ = setup
+    key = _key(setup)
+    with TestClient(app) as c:
+        cache = c.post("/v1/cachedContents", headers=key, json=CACHE).json()
+        before = len(CACHE["contents"])
+        answer = c.post(
+            "/v1beta/models/allowed:generateContent",
+            headers=key,
+            json={"contents": contents, "cachedContent": cache["name"]},
+        )
+        assert answer.status_code == 400, answer.text
+        message = answer.json()["error"]["message"]
+        assert f"contents[{bad}]" in message or f"contents.{bad}" in message, message
+        merged = bad + before
+        assert f"contents[{merged}]" not in message, message
+        assert f"contents.{merged}" not in message, message
+
+
+def test_a_finalize_after_the_file_is_gone_is_a_404_saying_so(setup, gstore) -> None:
+    app, *_ = setup
+    key = _key(setup)
+    with TestClient(app) as c:
+        path = _start(c, key)
+        headers = {"x-goog-upload-command": "upload, finalize"}
+        first = c.post(path, headers=headers, content=b"abc")
+        assert first.status_code == 200, first.text
+        gstore.files.clear()
+        gstore.content.clear()
+        again = c.post(path, headers=headers, content=b"abc")
+        assert again.status_code == 404, again.text
+        assert again.json()["error"]["status"] == "NOT_FOUND"
+        assert "gone" in again.json()["error"]["message"].lower()
+
+
+def test_a_store_that_completes_without_a_file_is_a_404_gone_too(setup, gstore) -> None:
+    app, *_ = setup
+    key = _key(setup)
+    real = gstore.handle
+
+    def without_file(request: httpx.Request) -> httpx.Response:
+        answer = real(request)
+        if request.method == "POST" and request.url.path.endswith("/complete"):
+            body = answer.json()
+            body.pop("file", None)
+            return httpx.Response(answer.status_code, json=body)
+        return answer
+
+    app.state.store_transport = httpx.MockTransport(without_file)
+    with TestClient(app) as c:
+        path = _start(c, key)
+        answer = c.post(path, headers={"x-goog-upload-command": "upload, finalize"}, content=b"abc")
+        assert answer.status_code == 404, answer.text
+        assert "gone" in answer.json()["error"]["message"].lower()

@@ -31,6 +31,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
@@ -46,6 +47,10 @@ from . import files_door, gemini, images
 from ._private_files import write_private_text
 from .files_door import MAX_FILE_BYTES, DoorRefusal
 from .store_client import StoreRefusal, StoreUnavailable
+
+log = logging.getLogger(__name__)
+
+FILE_GONE = "The uploaded file is gone (deleted or past its end); upload it again."
 
 router = APIRouter(tags=["files"])
 
@@ -330,12 +335,31 @@ class UploadAddresses:
         self._path = path
         self._key: bytes | None = None
 
+    def _stored(self) -> bytes | None:
+        """The key in the file: exactly 32 bytes, written as 64 hex digits; else None."""
+        try:
+            text = self._path.read_bytes().decode("ascii").strip()
+            key = bytes.fromhex(text)
+        except (OSError, ValueError):
+            return None
+        return key if len(key) == 32 and len(text) == 64 else None
+
     def _secret(self) -> bytes:
         if self._key is None:
-            if not self._path.exists():
+            key = self._stored()
+            if key is None:
+                if self._path.exists():
+                    log.warning(
+                        "%s did not hold a 32-byte key; made a new one. Uploads begun before "
+                        "must be started again.",
+                        self._path.name,
+                    )
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 write_private_text(self._path, secrets.token_hex(32) + chr(10), encoding="ascii")
-            self._key = bytes.fromhex(self._path.read_text(encoding="ascii").strip())
+                key = self._stored()
+                if key is None:
+                    raise OSError(f"{self._path.name} could not be written as a key")
+            self._key = key
         return self._key
 
     def _mac(self, signed: str) -> str:
@@ -523,9 +547,14 @@ async def _chunk(request: Request) -> Response:
         if exc.status == 400 and exc.title == "Bad parts":
             # What a store from before row 78 says to a completion that names no part.
             raise DoorRefusal(503, OLDER_STORE, code="store_unavailable") from exc
+        if exc.status == 404 and exc.detail.startswith("No such file"):
+            # A finalize sent again after the file it made was deleted or ended.
+            raise DoorRefusal(404, FILE_GONE) from exc
         raise files_door._refused(exc, kind="upload", ident=store_id) from exc
     if not done.get("file"):
-        raise DoorRefusal(502, "The store completed the upload without a file.")
+        # A finalize sent again after the file was deleted or ended: the upload did finish,
+        # and the file is gone.
+        raise DoorRefusal(404, FILE_GONE)
     return JSONResponse(
         {"file": file_resource(done["file"], request)},
         headers={"x-goog-upload-status": "final"},

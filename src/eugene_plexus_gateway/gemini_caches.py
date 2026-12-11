@@ -347,14 +347,18 @@ async def apply(
 
 
 def reindex(request: Request, message: str) -> str:
-    """A refusal that names `contents[n]` of the merged request, said for the request as its
-    caller wrote it: the cache's contents come first, and are not the caller's to count."""
+    """A refusal that names a content of the merged request (`contents[n]`, our checks, or
+    `contents.n`, the schema's), said for the request as its caller wrote it: the cache's
+    contents come first, and are not the caller's to count."""
     offset = getattr(request.state, "cache_offset", 0)
     if not offset:
         return message
 
     def own(found: re.Match[str]) -> str:
-        n = int(found.group(1))
-        return f"contents[{n - offset}]" if n >= offset else f"cachedContent.contents[{n}]"
+        bracket = found.group("bracket")
+        n = int(bracket if bracket is not None else found.group("dot"))
+        if n < offset:
+            return f"cachedContent.contents[{n}]"
+        return f"contents[{n - offset}]" if bracket is not None else f"contents.{n - offset}"
 
-    return re.sub(r"contents\[(\d+)\]", own, message)
+    return re.sub(r"(?<![\w.])contents(?:\[(?P<bracket>\d+)\]|\.(?P<dot>\d+))", own, message)

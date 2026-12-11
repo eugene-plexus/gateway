@@ -84,6 +84,8 @@ class GeminiStore(FakeStore):
             if upload is None or upload["owner"] != owner:
                 return self._missing("upload", parts[2])
             if sent.get("partIds") is None and upload["status"] == "completed":
+                if upload["file"] not in self.files:  # the store: only while the file is live
+                    return self._missing("file", upload["file"])
                 return httpx.Response(200, json=self._upload(parts[2]))
             if sent.get("partIds") is None:
                 ids = [p for p, (u, _, _) in self.parts.items() if u == parts[2]]
