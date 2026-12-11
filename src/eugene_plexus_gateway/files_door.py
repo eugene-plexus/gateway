@@ -78,6 +78,9 @@ BODY_LIMITS: dict[str, int] = {
     "/upload/v1/files": MAX_FILE_BYTES,
     "/v1beta/cachedContents": MAX_FILE_BYTES + _FORM_ROOM,
     "/v1/cachedContents": MAX_FILE_BYTES + _FORM_ROOM,
+    # A cache's ttl is patched with a small JSON body.
+    "/v1beta/cachedContents/{cache_id:path}": _JSON_BYTES,
+    "/v1/cachedContents/{cache_id:path}": _JSON_BYTES,
 }
 
 
@@ -665,7 +668,7 @@ class FilesBodyLimit:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
         limit = None
-        if scope["type"] == "http" and scope.get("method") == "POST":
+        if scope["type"] == "http" and scope.get("method") in ("POST", "PATCH"):
             for template, most in BODY_LIMITS.items():
                 if door_paths.matches(path, [template]):
                     limit = most

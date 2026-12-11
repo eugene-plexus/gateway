@@ -325,6 +325,24 @@ def test_a_chunk_past_the_limit_is_refused_in_gemini_words(setup, gstore, monkey
         assert "16 MiB" in refused.json()["error"]["message"]
 
 
+def test_a_cache_patch_body_has_a_limit_too(setup, gstore, monkeypatch) -> None:
+    from eugene_plexus_gateway import files_door
+
+    app, *_ = setup
+    # Every body-taking verb is bounded, not only POST (test_door_audit reads the routes).
+    for path in ("/v1beta/cachedContents/{cache_id:path}", "/v1/cachedContents/{cache_id:path}"):
+        assert path in files_door.BODY_LIMITS, path
+        monkeypatch.setitem(files_door.BODY_LIMITS, path, 10)
+    with TestClient(app) as c:
+        refused = c.patch(
+            "/v1/cachedContents/cachedContents/abc",
+            headers=_key(setup),
+            content=b'{"ttl": "60s", "padding": "' + b"x" * 20 + b'"}',
+        )
+        assert refused.status_code == 413
+        assert refused.json()["error"]["status"] == "INVALID_ARGUMENT"
+
+
 def test_the_store_being_down_is_a_503_that_names_the_cause(setup, gstore) -> None:
     app, *_ = setup
     key = _key(setup)
