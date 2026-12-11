@@ -8,9 +8,17 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-from ... import admission, anthropic, gemini, ignored_settings, server_tools
+from ... import (
+    admission,
+    anthropic,
+    gemini,
+    gemini_caches,
+    gemini_files,
+    ignored_settings,
+    server_tools,
+)
 from ..._generated.driver_models import EmbedRequest, GenerateResponse
 from ..._generated.models import (
     ChatCompletionRequest,
@@ -186,6 +194,15 @@ async def create_gemini_content(request: Request, model: str) -> Any:
                     400, "contents: conflicts with generateContentRequest.contents."
                 )
             raw = nested
+    # Row 78: the cache a request names, then the files it names, from the caller's own.
+    cached = await gemini_caches.apply(
+        request, raw, target, table=_routing(request), store=_store(request)
+    )
+    if isinstance(cached, Response):
+        return cached
+    raw = await gemini_files.resolve_file_data(request, cached)
+    if isinstance(raw, Response):
+        return raw
     try:
         body, ignored, thoughts = gemini.translate(
             raw, target, stream=stream, max_images=max_images(_store(request))

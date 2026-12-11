@@ -372,6 +372,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from . import files_door
 
     app.include_router(files_door.router)
+    # Row 78: Gemini's Files and cachedContents over the same store files.
+    from . import gemini_caches, gemini_files
+
+    app.include_router(gemini_files.router)
+    app.include_router(gemini_caches.router)
     # Row 54: a stored response by id, its input items, and conversations. After the
     # inference routes, so `/v1/responses/compact` and `/input_tokens` match first.
     from . import stored_responses

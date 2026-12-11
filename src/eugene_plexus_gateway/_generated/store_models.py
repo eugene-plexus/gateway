@@ -2193,6 +2193,15 @@ class StoredUploadPart(BaseModel):
     bytes: int
 
 
+class StoredFileEndRequest(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    expiresAfterSeconds: int = Field(
+        ..., description='Seconds from now until the file ends.', ge=1, le=2592000
+    )
+
+
 class PartId(RootModel[str]):
     root: str = Field(..., max_length=64)
 
@@ -2201,9 +2210,9 @@ class StoredUploadCompleteRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    partIds: list[PartId] = Field(
-        ...,
-        description='The parts, in the order they are joined. A part may be named once.',
+    partIds: list[PartId] | None = Field(
+        None,
+        description='The parts, in the order they are joined. A part may be named once.\nLeft out (row 78: the Gemini resumable upload, whose client never\nsees a part id), every part the upload holds is joined, in the\norder they were added.\n',
         max_length=10000,
         min_length=1,
     )

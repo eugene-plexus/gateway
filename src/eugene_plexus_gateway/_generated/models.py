@@ -53,7 +53,13 @@ class Role(StrEnum):
 
 
 class InlineData(BaseModel):
-    mimeType: str
+    """
+    `mimeType` or, as google-genai 3.x spells it, `mime_type` (row 78: the SDK's bytes parts
+    were refused before); both is a 400 unless equal.
+    """
+
+    mimeType: str | None = None
+    mime_type: str | None = None
     data: str
 
 
@@ -75,26 +81,6 @@ class FunctionResponse(BaseModel):
     id: str | None = None
     name: str
     response: dict[str, Any]
-
-
-class GeminiPart(BaseModel):
-    """
-    Text, inline image/audio/PDF, function call or result. Existing attachment size and MIME
-    limits apply. Backend reasoning returns as text with thought true only when requested.
-    """
-
-    text: str | None = None
-    inlineData: InlineData | None = None
-    functionCall: FunctionCall | None = None
-    functionResponse: FunctionResponse | None = Field(
-        None,
-        description='Matched to the preceding call by id, or by name in call order when ids are absent. An\nambiguous or missing call is a 400 naming functionResponse; its content is never lost.',
-    )
-    thought: bool | None = None
-    thoughtSignature: str | None = Field(
-        None,
-        description='Opaque client data, never invented by the door. The Gemini provider retains its own\nrequired signatures on the shared path (G2).',
-    )
 
 
 class GeminiFunctionDeclaration(BaseModel):
@@ -244,6 +230,129 @@ class GeminiModelNameMapping(BaseModel):
 
     model: str = Field(..., min_length=1)
     targets: list[Target] = Field(..., max_length=1, min_length=1)
+
+
+class GeminiEmpty(BaseModel):
+    """
+    The empty object Gemini answers a delete with.
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+
+
+class State(StrEnum):
+    ACTIVE = 'ACTIVE'
+
+
+class Source(StrEnum):
+    UPLOADED = 'UPLOADED'
+
+
+class GeminiFile(BaseModel):
+    """
+    Gemini's File resource over a store file (row 78). `name` is `files/<store id>`; `uri` is an
+    absolute address on this gateway (`/v1beta/files/<id>` or `/v1/files/<id>`, as the request
+    came), which `fileData.fileUri` reads back for the same owner only. `sizeBytes` is a
+    string, as Gemini's int64 is. `expirationTime` is the file's end, and is left out when
+    the file has none (a file made through OpenAI's door is kept until deleted); a file made
+    here ends 48 hours after it was made. `state` is always ACTIVE: the store has the bytes
+    before it answers.
+    """
+
+    name: str
+    displayName: str | None = None
+    mimeType: str
+    sizeBytes: str
+    createTime: AwareDatetime
+    updateTime: AwareDatetime
+    expirationTime: AwareDatetime | None = None
+    sha256Hash: str | None = Field(
+        None, description='Base64 of the hex digest, as Gemini reports it.'
+    )
+    uri: str
+    state: State
+    source: Source
+
+
+class GeminiFileList(BaseModel):
+    files: list[GeminiFile]
+    nextPageToken: str | None = Field(None, description='Omitted on the last page.')
+
+
+class File(BaseModel):
+    name: str | None = Field(
+        None, description='Refused when set: Eugene names the file.'
+    )
+    displayName: str | None = None
+    display_name: str | None = None
+    mimeType: str | None = None
+    mime_type: str | None = None
+    sizeBytes: str | None = None
+    size_bytes: int | None = None
+
+
+class GeminiFileUploadStart(BaseModel):
+    """
+    The JSON body of an upload's `start`. Both spellings are read: `displayName` and
+    `display_name` (google-genai 3.x), `mimeType` and `mime_type`, `sizeBytes` and
+    `size_bytes`. The headers `X-Goog-Upload-Header-Content-Length` and `-Content-Type` win.
+    """
+
+    file: File | None = None
+
+
+class GeminiFileUploadResult(BaseModel):
+    """
+    `{}` while the upload is open; `{"file": File}` after `upload, finalize`.
+    """
+
+    file: GeminiFile | None = None
+
+
+class GeminiFileData(BaseModel):
+    """
+    A reference to one of the caller's own files (row 78). The last `files/<id>` in `fileUri`
+    names it (an absolute address, as `File.uri` gives, or `files/<id>`); the host is not
+    checked. The file is read from the store and carried inline, as `file_id` is on the other
+    doors: a PDF as a PDF, an image as an image, UTF-8 text as text. **Another owner's file is a
+    404**, as a file that does not exist. An address that is not one of this gateway's files
+    is a 400. google-genai sends `file_uri` and `mime_type`; both spellings are read.
+    """
+
+    fileUri: str | None = None
+    file_uri: str | None = None
+    mimeType: str | None = None
+    mime_type: str | None = None
+
+
+class GeminiCachedContent(BaseModel):
+    """
+    Gemini's CachedContent over a store file (row 78). `name` is `cachedContents/<store file
+    id>`. `expireTime` is the file's end. `updateTime` and `usageMetadata` are left out: the
+    store does not record when a life was last changed, and no model counted the cache.
+    """
+
+    name: str
+    displayName: str | None = None
+    model: str
+    createTime: AwareDatetime
+    expireTime: AwareDatetime
+
+
+class GeminiCachedContentList(BaseModel):
+    cachedContents: list[GeminiCachedContent]
+    nextPageToken: str | None = None
+
+
+class ToolConfig(BaseModel):
+    functionCallingConfig: GeminiFunctionCallingConfig | None = None
+
+
+class GeminiUpdateCachedContentRequest(BaseModel):
+    ttl: str | None = Field(None, pattern='^[0-9]+(\\.[0-9]+)?s$')
+    expireTime: AwareDatetime | None = None
 
 
 class Error(BaseModel):
@@ -3563,7 +3672,7 @@ class SearchAccountView(BaseModel):
     )
 
 
-class Source(StrEnum):
+class Source1(StrEnum):
     """
     `config` — the `controlUrl` config field, set by an operator
     and used as given, even when wrong. `agent` — derived on
@@ -3591,7 +3700,7 @@ class ControlRootView(BaseModel):
 
     """
 
-    source: Source = Field(
+    source: Source1 = Field(
         ...,
         description="`config` — the `controlUrl` config field, set by an operator\nand used as given, even when wrong. `agent` — derived on\nthis refresh from the gateway's own agent: `GET /v1/node`\n(`controlUrl`, when the node is enrolled), else the\n`control` component the agent declares. `none` — neither\nknew of one; the table is built from the one configured\nagent, which is a single-host install.\n",
     )
@@ -4524,7 +4633,7 @@ class Prometheus(BaseModel):
     )
 
 
-class State(StrEnum):
+class State1(StrEnum):
     """
     `off` with no `telemetryOtlpEndpoint`. `ok` after a push the collector
     accepted. `failing` when the last push did not arrive; `lastError` says
@@ -4538,7 +4647,7 @@ class State(StrEnum):
 
 
 class Otlp(BaseModel):
-    state: State = Field(
+    state: State1 = Field(
         ...,
         description='`off` with no `telemetryOtlpEndpoint`. `ok` after a push the collector\naccepted. `failing` when the last push did not arrive; `lastError` says\nwhy. A failing export never slows or refuses a request.\n',
     )
@@ -5249,15 +5358,28 @@ class GatewayInfo(BaseModel):
     library: GatewayLibraryStatus
 
 
-class ToolConfig(BaseModel):
-    functionCallingConfig: GeminiFunctionCallingConfig | None = None
+class GeminiPart(BaseModel):
+    """
+    Text, inline image/audio/PDF, function call or result. Existing attachment size and MIME
+    limits apply. Backend reasoning returns as text with thought true only when requested.
+    """
 
-
-class GeminiContent(BaseModel):
-    role: Role | None = Field(
-        None, description='Omitted for systemInstruction; otherwise defaults to user.'
+    text: str | None = None
+    inlineData: InlineData | None = Field(
+        None,
+        description="`mimeType` or, as google-genai 3.x spells it, `mime_type` (row 78: the SDK's bytes parts\nwere refused before); both is a 400 unless equal.",
     )
-    parts: list[GeminiPart] = Field(..., min_length=1)
+    fileData: GeminiFileData | None = None
+    functionCall: FunctionCall | None = None
+    functionResponse: FunctionResponse | None = Field(
+        None,
+        description='Matched to the preceding call by id, or by name in call order when ids are absent. An\nambiguous or missing call is a 400 naming functionResponse; its content is never lost.',
+    )
+    thought: bool | None = None
+    thoughtSignature: str | None = Field(
+        None,
+        description='Opaque client data, never invented by the door. The Gemini provider retains its own\nrequired signatures on the shared path (G2).',
+    )
 
 
 class GeminiTool(BaseModel):
@@ -5293,29 +5415,6 @@ class GeminiGenerationConfig(BaseModel):
         None, description='JSON Schema form; mutually exclusive with responseSchema.'
     )
     thinkingConfig: GeminiThinkingConfig | None = None
-
-
-class GeminiCandidate(BaseModel):
-    index: Literal[0] = Field(0, ge=0)
-    content: GeminiContent | None = None
-    finishReason: FinishReason | None = Field(
-        None,
-        description='STOP for stop or tool calls, MAX_TOKENS for length, SAFETY only for observed\ncontent_filter. Never invent a safety refusal.',
-    )
-
-
-class GeminiEmbedContentRequest(BaseModel):
-    model: str | None = None
-    content: GeminiContent
-    taskType: str | None = None
-    task_type: str | None = None
-    title: str | None = None
-    outputDimensionality: int | None = Field(None, ge=1)
-    output_dimensionality: int | None = Field(None, ge=1)
-
-
-class GeminiBatchEmbedContentsRequest(BaseModel):
-    requests: list[GeminiEmbedContentRequest] = Field(..., min_length=1)
 
 
 class GeminiListModelsResponse(BaseModel):
@@ -6969,87 +7068,51 @@ class MetricRequestPage(BaseModel):
     nextCursor: str | None = Field(None, description='Absent or null on the last page.')
 
 
-class GeminiGenerateContentRequest(BaseModel):
+class GeminiContent(BaseModel):
+    role: Role | None = Field(
+        None, description='Omitted for systemInstruction; otherwise defaults to user.'
+    )
+    parts: list[GeminiPart] = Field(..., min_length=1)
+
+
+class GeminiCandidate(BaseModel):
+    index: Literal[0] = Field(0, ge=0)
+    content: GeminiContent | None = None
+    finishReason: FinishReason | None = Field(
+        None,
+        description='STOP for stop or tool calls, MAX_TOKENS for length, SAFETY only for observed\ncontent_filter. Never invent a safety refusal.',
+    )
+
+
+class GeminiEmbedContentRequest(BaseModel):
+    model: str | None = None
+    content: GeminiContent
+    taskType: str | None = None
+    task_type: str | None = None
+    title: str | None = None
+    outputDimensionality: int | None = Field(None, ge=1)
+    output_dimensionality: int | None = Field(None, ge=1)
+
+
+class GeminiBatchEmbedContentsRequest(BaseModel):
+    requests: list[GeminiEmbedContentRequest] = Field(..., min_length=1)
+
+
+class GeminiCreateCachedContentRequest(BaseModel):
     """
-    Native Gemini request translated onto the shared chat path. Unsupported settings are refused
-    by field name. Untested capabilities are attempted rather than blocked by an unmeasured
-    allowlist.
+    `model`, then at least one of `contents`, `systemInstruction` and `tools`; `ttl` ("300s") or
+    `expireTime` (RFC 3339), one of them, default one hour. A use of the cache names the same
+    model as `model` resolves to, or is refused.
     """
 
-    contents: list[GeminiContent] = Field(..., min_length=1)
+    model: str
+    displayName: str | None = Field(None, max_length=128)
+    contents: list[GeminiContent] | None = None
     systemInstruction: GeminiContent | None = None
     tools: list[GeminiTool] | None = None
     toolConfig: ToolConfig | None = None
-    generationConfig: GeminiGenerationConfig | None = None
-    safetySettings: list[SafetySetting] | None = Field(
-        None,
-        description='Accepted; named as ignored because no local safety filter runs.',
-    )
-    model: str | None = Field(
-        None,
-        description='Used inside countTokens.generateContentRequest only. When present it must resolve to the\nsame model as the URL; a mismatch is a 400 naming generateContentRequest.model.',
-    )
-
-
-class GeminiStreamGenerateContentResponse(BaseModel):
-    """
-    One SSE data object. Each frame carries Gemini response fields as available; text and tool
-    parts are deltas, usageMetadata may arrive only at the end, and finishReason appears only
-    when observed. No synthetic usage or finish reason.
-    """
-
-    candidates: list[GeminiCandidate] | None = Field(None, max_length=1)
-    usageMetadata: GeminiUsageMetadata | None = None
-    modelVersion: str | None = Field(
-        None,
-        description='The Eugene model id that actually answered, after role routing and failover.',
-    )
-    responseId: str | None = None
-
-
-class GeminiGenerateContentResponse(BaseModel):
-    """
-    A complete answer. SSE uses the same fields but may omit candidates in a usage-only frame
-    and usageMetadata until the final frame. Required fields here apply to a complete
-    non-streamed response.
-    """
-
-    candidates: list[GeminiCandidate] = Field(..., max_length=1)
-    usageMetadata: GeminiUsageMetadata
-    modelVersion: str = Field(
-        ...,
-        description='The Eugene model id that actually answered, after role routing and failover.',
-    )
-    responseId: str | None = None
-
-
-class GeminiCountTokensRequest1(BaseModel):
-    """
-    Either contents or a full generateContentRequest including system instructions and tools,
-    never both. The SDK sends contents for an ordinary count_tokens call.
-    """
-
-    contents: list[GeminiContent] = Field(..., min_length=1)
-    generateContentRequest: GeminiGenerateContentRequest | None = None
-
-
-class GeminiCountTokensRequest2(BaseModel):
-    """
-    Either contents or a full generateContentRequest including system instructions and tools,
-    never both. The SDK sends contents for an ordinary count_tokens call.
-    """
-
-    contents: list[GeminiContent] | None = Field(None, min_length=1)
-    generateContentRequest: GeminiGenerateContentRequest
-
-
-class GeminiCountTokensRequest(
-    RootModel[GeminiCountTokensRequest1 | GeminiCountTokensRequest2]
-):
-    root: GeminiCountTokensRequest1 | GeminiCountTokensRequest2 = Field(
-        ...,
-        description='Either contents or a full generateContentRequest including system instructions and tools,\nnever both. The SDK sends contents for an ordinary count_tokens call.',
-    )
+    ttl: str | None = Field(None, pattern='^[0-9]+(\\.[0-9]+)?s$')
+    expireTime: AwareDatetime | None = None
 
 
 class DriversInfo(BaseModel):
@@ -7918,6 +7981,93 @@ class ClientAdmissionRequest(BaseModel):
         description='Root-issued OIDC access token carried alongside the app key in\nX-Eugene-Person-Token. The root checks its signature, session,\ncurrent person access and exact registered app owner on every check,\nacquisition and renewal. Required for app:workbench@ keys. Never\npersist or log this token. A standalone authority refuses it.\n',
         max_length=16384,
         min_length=1,
+    )
+
+
+class GeminiGenerateContentRequest(BaseModel):
+    """
+    Native Gemini request translated onto the shared chat path. Unsupported settings are refused
+    by field name. Untested capabilities are attempted rather than blocked by an unmeasured
+    allowlist.
+    """
+
+    contents: list[GeminiContent] = Field(..., min_length=1)
+    systemInstruction: GeminiContent | None = None
+    tools: list[GeminiTool] | None = None
+    toolConfig: ToolConfig | None = None
+    generationConfig: GeminiGenerationConfig | None = None
+    cachedContent: str | None = Field(
+        None,
+        description="`cachedContents/<id>`, one of the caller's own (row 78). Its `contents` come first, then\nthe request's. Its `systemInstruction`, `tools` and `toolConfig` are used, and the\nrequest may not set one the cache has (400, as at Gemini). A cache made for another\nmodel is a 400; another owner's is a 404. `usageMetadata.cachedContentTokenCount` is\nreported only when the engine reports cached prompt tokens.",
+    )
+    safetySettings: list[SafetySetting] | None = Field(
+        None,
+        description='Accepted; named as ignored because no local safety filter runs.',
+    )
+    model: str | None = Field(
+        None,
+        description='Used inside countTokens.generateContentRequest only. When present it must resolve to the\nsame model as the URL; a mismatch is a 400 naming generateContentRequest.model.',
+    )
+
+
+class GeminiStreamGenerateContentResponse(BaseModel):
+    """
+    One SSE data object. Each frame carries Gemini response fields as available; text and tool
+    parts are deltas, usageMetadata may arrive only at the end, and finishReason appears only
+    when observed. No synthetic usage or finish reason.
+    """
+
+    candidates: list[GeminiCandidate] | None = Field(None, max_length=1)
+    usageMetadata: GeminiUsageMetadata | None = None
+    modelVersion: str | None = Field(
+        None,
+        description='The Eugene model id that actually answered, after role routing and failover.',
+    )
+    responseId: str | None = None
+
+
+class GeminiGenerateContentResponse(BaseModel):
+    """
+    A complete answer. SSE uses the same fields but may omit candidates in a usage-only frame
+    and usageMetadata until the final frame. Required fields here apply to a complete
+    non-streamed response.
+    """
+
+    candidates: list[GeminiCandidate] = Field(..., max_length=1)
+    usageMetadata: GeminiUsageMetadata
+    modelVersion: str = Field(
+        ...,
+        description='The Eugene model id that actually answered, after role routing and failover.',
+    )
+    responseId: str | None = None
+
+
+class GeminiCountTokensRequest1(BaseModel):
+    """
+    Either contents or a full generateContentRequest including system instructions and tools,
+    never both. The SDK sends contents for an ordinary count_tokens call.
+    """
+
+    contents: list[GeminiContent] = Field(..., min_length=1)
+    generateContentRequest: GeminiGenerateContentRequest | None = None
+
+
+class GeminiCountTokensRequest2(BaseModel):
+    """
+    Either contents or a full generateContentRequest including system instructions and tools,
+    never both. The SDK sends contents for an ordinary count_tokens call.
+    """
+
+    contents: list[GeminiContent] | None = Field(None, min_length=1)
+    generateContentRequest: GeminiGenerateContentRequest
+
+
+class GeminiCountTokensRequest(
+    RootModel[GeminiCountTokensRequest1 | GeminiCountTokensRequest2]
+):
+    root: GeminiCountTokensRequest1 | GeminiCountTokensRequest2 = Field(
+        ...,
+        description='Either contents or a full generateContentRequest including system instructions and tools,\nnever both. The SDK sends contents for an ordinary count_tokens call.',
     )
 
 

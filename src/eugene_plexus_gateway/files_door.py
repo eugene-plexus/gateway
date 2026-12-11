@@ -50,7 +50,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from starlette.datastructures import UploadFile
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import admission, door_paths, images, tokens
+from . import admission, door_paths, gemini, images, tokens
 from .store_client import StoreClient, StoreRefusal, StoreUnavailable
 
 router = APIRouter(tags=["files"])
@@ -73,6 +73,11 @@ BODY_LIMITS: dict[str, int] = {
     "/v1/uploads/{upload_id}/parts": MAX_FILE_BYTES + _FORM_ROOM,
     "/v1/uploads/{upload_id}/complete": _JSON_BYTES,
     "/v1/uploads/{upload_id}/cancel": _JSON_BYTES,
+    # Row 78: one chunk of a Gemini resumable upload, and a cached content's JSON.
+    "/upload/v1beta/files": MAX_FILE_BYTES,
+    "/upload/v1/files": MAX_FILE_BYTES,
+    "/v1beta/cachedContents": MAX_FILE_BYTES + _FORM_ROOM,
+    "/v1/cachedContents": MAX_FILE_BYTES + _FORM_ROOM,
 }
 
 
@@ -169,19 +174,31 @@ def _credential(request: Request, anthropic: bool) -> str | None:
     return None
 
 
-async def owner_for(request: Request, *, anthropic: bool) -> str:
-    """The owner this request acts for, verified; `DoorRefusal` when it cannot be."""
+async def owner_for(
+    request: Request,
+    *,
+    anthropic: bool,
+    credential: str | None = None,
+    missing: str | None = None,
+) -> str:
+    """The owner this request acts for, verified; `DoorRefusal` when it cannot be.
+
+    `credential` is a key the asking door read itself (the Gemini door's `x-goog-api-key`
+    or `?key=`, row 78); `missing` is that door's words for a request with none."""
     from .dependencies import front_door_claims, require_authorized
 
     auth = request.app.state.auth_state
     if auth.auth_disabled:
         return "install"
-    token = _credential(request, anthropic)
+    token = credential or _credential(request, anthropic)
     if token is None:
         raise DoorRefusal(
             401,
-            "No credential. Send an Eugene Plexus client key as `Authorization: Bearer`"
-            + (" or `x-api-key`." if anthropic else "."),
+            missing
+            or (
+                "No credential. Send an Eugene Plexus client key as `Authorization: Bearer`"
+                + (" or `x-api-key`." if anthropic else ".")
+            ),
             code="invalid_api_key",
         )
     try:
@@ -400,6 +417,11 @@ def _int_param(request: Request, name: str, low: int, high: int) -> int | None:
 
 @router.get("/v1/files")
 async def list_files(request: Request) -> Response:
+    if gemini.has_key(request.scope):
+        from . import gemini_files
+
+        return await gemini_files.list_files(request)
+
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         query = request.query_params
         if anthropic:
@@ -427,7 +449,8 @@ async def list_files(request: Request) -> Response:
             cursor = params.get("after") or params.get("before")
             raise _refused(exc, kind="file", ident=str(cursor)) from exc
         render = anthropic_file if anthropic else openai_file
-        data = [render(kept) for kept in listing["data"]]
+        # A Gemini cached content is a store file too, and is no one's upload (row 78).
+        data = [render(kept) for kept in listing["data"] if not gemini.is_cache(kept)]
         page: dict[str, Any] = {
             "data": data,
             "first_id": data[0]["id"] if data else None,
@@ -441,6 +464,11 @@ async def list_files(request: Request) -> Response:
 
 @router.get("/v1/files/{file_id}")
 async def retrieve_file(request: Request, file_id: str) -> Response:
+    if gemini.has_key(request.scope):
+        from . import gemini_files
+
+        return await gemini_files.retrieve_file(request, file_id)
+
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         try:
             kept = await _store(request).call("GET", f"/v1/files/{_safe(file_id)}", owner)
@@ -453,6 +481,11 @@ async def retrieve_file(request: Request, file_id: str) -> Response:
 
 @router.delete("/v1/files/{file_id}")
 async def delete_file(request: Request, file_id: str) -> Response:
+    if gemini.has_key(request.scope):
+        from . import gemini_files
+
+        return await gemini_files.delete_file(request, file_id)
+
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         try:
             gone = await _store(request).call("DELETE", f"/v1/files/{_safe(file_id)}", owner)
@@ -667,6 +700,13 @@ class FilesBodyLimit:
         await self.app(scope, replay, send)
 
     async def _refuse(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
+        if gemini.is_gemini_path(scope["path"]):
+            await gemini.error_response(
+                413,
+                "body: exceeds the 16 MiB limit of one request; send a larger file in chunks of "
+                "at most 16 MiB.",
+            )(scope, receive, send)
+            return
         refusal = DoorRefusal(
             413,
             "body: exceeds the 16 MiB request limit; send a larger file through /v1/uploads "
@@ -755,14 +795,18 @@ class _Resolving:
         return size
 
 
-async def _fetch(ctx: _Resolving, ident: str, where: str) -> _Found:
+async def _fetch(ctx: _Resolving, ident: str, where: str, *, missing: int = 400) -> _Found:
+    """One of the owner's files, read. `missing` is the status a file that is not theirs is
+    refused with: 400 on the OpenAI doors, 404 on Gemini's (row 78)."""
     store = _store(ctx.request)
     try:
         kept = await store.call("GET", f"/v1/files/{_safe(ident)}", ctx.owner)
     except StoreRefusal as exc:
         if exc.status == 404:
-            raise DoorRefusal(400, f"{where}: no such file: {ident}.", param=where) from exc
+            raise DoorRefusal(missing, f"{where}: no such file: {ident}.", param=where) from exc
         raise _refused(exc, kind="file", ident=ident) from exc
+    if gemini.is_cache(kept):
+        raise DoorRefusal(missing, f"{where}: no such file: {ident}.", param=where)
     allowed = ctx.take(int(kept["bytes"]), ident, where)
     try:
         data, media = await store.read(
@@ -770,7 +814,7 @@ async def _fetch(ctx: _Resolving, ident: str, where: str) -> _Found:
         )
     except StoreRefusal as exc:
         if exc.status == 404:
-            raise DoorRefusal(400, f"{where}: no such file: {ident}.", param=where) from exc
+            raise DoorRefusal(missing, f"{where}: no such file: {ident}.", param=where) from exc
         if exc.status == 413:
             raise DoorRefusal(
                 400, f"{where}: {ident} is larger than its record says.", param=where

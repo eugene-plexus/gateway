@@ -42,6 +42,7 @@ _STATUS = {
     401: "UNAUTHENTICATED",
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
+    409: "ABORTED",
     413: "INVALID_ARGUMENT",
     429: "RESOURCE_EXHAUSTED",
     499: "CANCELLED",
@@ -52,11 +53,29 @@ _STATUS = {
 }
 
 
+#: A cached content is a store file of this kind (row 78); no Files door lists it.
+CACHE_MIME = "application/vnd.eugene-plexus.gemini-cached-content+json"
+#: Paths only Gemini's Files and cachedContents doors answer. `/v1/files` is shared with
+#: OpenAI's and Anthropic's, told apart by a Gemini key (`has_key`).
+FILE_PREFIXES = ("/v1beta/files", "/upload/v1", "/v1beta/cachedContents", "/v1/cachedContents")
+
+
+def is_cache(kept: Any) -> bool:
+    return isinstance(kept, dict) and kept.get("mimeType") == CACHE_MIME
+
+
+def is_gemini_path(path: str) -> bool:
+    """A request for Gemini's Files or cachedContents doors, by path alone."""
+    return path.startswith(FILE_PREFIXES)
+
+
 def is_request(scope: Scope) -> bool:
     return (
         scope["path"].startswith("/v1beta/models")
         or door_paths.matches(scope["path"], BODY_PATHS)
         or (scope["path"].startswith("/v1/models") and has_key(scope))
+        or is_gemini_path(scope["path"])
+        or (scope["path"].startswith("/v1/files") and has_key(scope))
     )
 
 
@@ -104,7 +123,9 @@ class QueryKeyRedaction:
                 logger.addFilter(_QueryKeyFilter())
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["path"].startswith(("/v1/models", "/v1beta/models")):
+        if scope["type"] == "http" and scope["path"].startswith(
+            ("/v1/models", "/v1beta/models", "/v1/files", "/v1beta/files", *FILE_PREFIXES[1:])
+        ):
             pairs = parse_qsl(
                 scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True
             )
@@ -215,7 +236,10 @@ def translate(
                     parts.append({"type": "text", "text": part["text"]})
             elif "inlineData" in part:
                 inline = part["inlineData"]
-                mime, data = inline["mimeType"], inline["data"]
+                # google-genai 3.x spells it mime_type (measured, row 78).
+                mime, data = _alias(inline, "mimeType", "mime_type"), inline["data"]
+                if not isinstance(mime, str) or not mime:
+                    raise Refusal("inlineData.mimeType: required.")
                 if mime.startswith("image/"):
                     parts.append(
                         {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
