@@ -4,7 +4,8 @@ Every API door lives in its own module under `routes/doors/` (plus
 `routes/web_search.py`, `files_door.py`, and `stored_responses.py`). This
 audit inspects the assembled FastAPI application directly so a new or edited
 door cannot silently skip a body limit, drop auth/admission, or change a
-mounted path or HTTP method.
+mounted path or HTTP method, and a new owner (config, admin) route cannot
+read a body before it checks the credential (gateway#23).
 """
 
 from __future__ import annotations
@@ -13,15 +14,19 @@ import inspect
 from collections.abc import Iterator
 
 from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 
 from eugene_plexus_gateway import door_paths, files_door, gemini, stored_responses
 from eugene_plexus_gateway.admission import CLIENT_ADMISSION_PATHS, ClientAdmissionMiddleware
-from eugene_plexus_gateway.app import create_app
+from eugene_plexus_gateway.app import OWNER_BODY_BYTES, create_app
 from eugene_plexus_gateway.body_limit import InferenceBodyLimit
+from eugene_plexus_gateway.credential_first import BODY_METHODS, CredentialFirst
 from eugene_plexus_gateway.dependencies import require_authorized
 from eugene_plexus_gateway.gemini_body_limit import GeminiBodyLimit
 from eugene_plexus_gateway.routes import inference as inference_facade
 from eugene_plexus_gateway.settings import Settings
+from tests.conftest import FakeDriverClient, FakeInstall, make_routing_table
+from tests.test_credential_first import MIB, send_raw
 
 #: Modules that define non-front-door routes (health, operator config/admin,
 #: roles, info, metrics, telemetry). Every other `APIRoute` on `create_app()`
@@ -278,3 +283,56 @@ def test_inference_facade_preserves_backward_compatible_exports() -> None:
     missing = [name for name in expected_symbols if not hasattr(inference_facade, name)]
     assert not missing, f"routes.inference facade missing re-exported symbols: {missing}"
     assert inference_facade.log.name == "eugene_plexus_gateway.routes.inference"
+
+
+def test_every_body_taking_owner_route_checks_its_credential_before_its_body(
+    settings: Settings, install: FakeInstall, fake_driver: FakeDriverClient
+) -> None:
+    """gateway#23: every body-taking route that is not a front door (config, admin,
+    roles, info, metrics, telemetry) answers an unauthenticated request without reading
+    a byte of its body, and bounds an operator's body at `OWNER_BODY_BYTES`. Found from
+    the routes, and checked by sending, so a new owner route cannot be missed."""
+    app = create_app(settings=settings)
+    app.state.routing = make_routing_table(fake_driver)
+    app.state.auth_state = install.auth_state()
+    app.state.request_exit = lambda: None
+    # Added last, so it runs before every other middleware, the body limits among them.
+    assert app.user_middleware[0].cls is CredentialFirst
+    assert app.user_middleware[0].kwargs["limit"] == OWNER_BODY_BYTES
+
+    owner_routes = [
+        (method, route.path)
+        for route in _walk_routes(app.routes)
+        if route.endpoint.__module__ in _NON_FRONT_DOOR_MODULES
+        for method in sorted(route.methods & BODY_METHODS)
+    ]
+    # The walk must find the routes it exists for, or every assertion below holds of nothing.
+    assert {
+        ("PATCH", "/v1/config"),
+        ("POST", "/v1/config/test"),
+        ("POST", "/v1/runtimes/switch"),
+        ("POST", "/v1/admin/drivers/probe"),
+    } <= set(owner_routes)
+
+    read_first: list[str] = []
+    unbounded: list[str] = []
+    session = f"Bearer {install.session()}".encode()
+    with TestClient(app) as client:
+        for method, path in owner_routes:
+            assert "{" not in path, f"{path}: send_raw needs a sample value for its parameter"
+            status, _, reads = send_raw(client, method, path, size=MIB)
+            if status != 401 or reads:
+                read_first.append(f"{method} {path} -> {status}, {reads} read(s)")
+            if path in ("/v1/admin/restart", "/v1/admin/drain"):
+                continue  # an operator's call would restart or drain the gateway under test
+            status, _, _ = send_raw(
+                client,
+                method,
+                path,
+                size=OWNER_BODY_BYTES + 1,
+                headers=[(b"authorization", session)],
+            )
+            if status != 413:
+                unbounded.append(f"{method} {path} -> {status}")
+    assert not read_first, f"owner route(s) that read a body before the credential: {read_first}"
+    assert not unbounded, f"owner route(s) without the owner body limit: {unbounded}"

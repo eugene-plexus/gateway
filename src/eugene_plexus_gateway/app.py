@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
 
-from . import __version__, fair_queue, telemetry
+from . import __version__, credential_first, fair_queue, telemetry
 from ._http import client_for
 from .auth_state import AuthState, load_auth_state
 from .client_keys import ClientKeyGuard
@@ -50,6 +50,10 @@ from .routing import RoutingTable
 from .settings import Settings, load_settings
 
 log = logging.getLogger(__name__)
+
+#: gateway#23: the most an owner route (config, admin) takes. A config patch
+#: or a probe is a few KiB; before this the server's own limit applied.
+OWNER_BODY_BYTES = 1024 * 1024
 
 
 @asynccontextmanager
@@ -342,6 +346,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # session token. Service tokens are rejected here, because a peer
     # component has no business restarting the gateway.
     operator_only = [Depends(require_operator)]
+    # gateway#23: each router's credential, as `CredentialFirst` checks it
+    # before the body is read. A router mounted here with a gate belongs in it.
+    owner_gates = credential_first.gates_for(
+        [
+            (config_routes.router, require_operator),
+            (roles_routes.router, operations_read),
+            (admin_routes.router, require_operator),
+            (admin_routes.drain_router, require_operator_or_local_agent),
+            (info_routes.router, require_operator),
+            (metrics_routes.router, operations_read),
+        ]
+    )
     app.include_router(config_routes.router, dependencies=operator_only)
     # Row 39: a person with an operations power reads roles and the metrics
     # summary (`operations.py`); every other route here is the owner's.
@@ -448,4 +464,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # (exact paths) cannot match.
     app.add_middleware(files_door.FilesBodyLimit)
     app.add_middleware(QueryKeyRedaction)
+    # gateway#23: added last, so it runs first. An owner route's credential is
+    # checked before any body byte is read, and its body is then bounded.
+    app.add_middleware(credential_first.CredentialFirst, gates=owner_gates, limit=OWNER_BODY_BYTES)
     return app
