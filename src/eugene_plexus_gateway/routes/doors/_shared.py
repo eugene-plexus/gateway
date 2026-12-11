@@ -547,6 +547,10 @@ def _no_such_model(model: str, table: RoutingTable | None) -> _Failure:
             error_type="model_not_found",
             param="model",
         )
+    adapter = table.adapter_refusal(model) if table is not None else None
+    if adapter is not None:
+        # Row 61: an adapter no runtime holds, with the runtimes that could.
+        return _Failure(code=404, message=adapter, error_type="model_not_found", param="model")
     known = table.known_models() if table is not None else []
     if known:
         hint = f" Available models: {', '.join(known)}."

@@ -675,6 +675,38 @@ class LoraStackEntry(BaseModel):
     )
 
 
+class AdapterEntry(BaseModel):
+    """
+    One LoRA adapter a language model's runtime holds beside its base
+    (row 61). Unlike an image model's LoRA stack (`LoraStackEntry`),
+    an adapter is not applied to every request: the engine loads it
+    and applies it only to a request for `<model alias>:<name>`. A
+    request for the model's own alias gets the base model alone. The
+    same shape on a profile (`ModelProfileSpec.adapters`) and a
+    runtime (`RuntimeSpec.adapters`), so composing one into the other
+    is a copy.
+
+    """
+
+    name: str = Field(
+        ...,
+        description="What a client adds to the model's alias to ask for this\nadapter: `<alias>:<name>` on `GET /v1/models`. Unique within\none profile or runtime. No `:` or `/`, so the joined id reads\none way.\n",
+        max_length=64,
+        min_length=1,
+        pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$',
+    )
+    path: str = Field(
+        ...,
+        description='The adapter, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora` and whose `lora.task` is\n`text`): a GGUF adapter file for llama.cpp, an adapter folder\n(`adapter_config.json`) for vLLM. A node resolves it to its\nown spelling at every spawn.\n',
+        min_length=1,
+    )
+    rank: int | None = Field(
+        None,
+        description="The adapter's rank, as the library read it\n(`LoraDetail.rank`). vLLM must be told the largest rank it\nwill load (`--max-lora-rank`); llama.cpp reads it from the\nfile and ignores this.\n",
+        ge=1,
+    )
+
+
 class MlxQuantizationRule(StrEnum):
     """
     The one marker the library reads that decides an engine: a
@@ -923,17 +955,71 @@ class SupportedModel(BaseModel):
     )
 
 
-class EngineModelList(BaseModel):
+class EngineRecipeSlot(BaseModel):
     """
-    One engine's `supportedModels`, as a caller sends it to the
-    library's search (`CatalogueSearchRequest.engines`): the console the
-    picked node's, as it sends that node's `accepts` to the judge, so the
-    library calls no agent.
+    One part a recipe loads, as the engine declares it (row 67a-2).
+    """
+
+    id: str = Field(
+        ...,
+        description="The engine's slot id (`diffusion_model`, `vae`, `llm`, `t5xxl`, ...), the keys of `ImageSlotFiles`.",
+        min_length=1,
+    )
+    required: bool | None = Field(
+        False, description='The model does not start without a file in this slot.'
+    )
+    label: str | None = Field(
+        None,
+        description='The engine\'s own words for the part, when it gives some ("Qwen 3 Text Encoder").',
+    )
+
+
+class EngineRecipe(BaseModel):
+    """
+    One model-loading recipe an engine declares (row 67a-2):
+    stable-diffusion.cpp's built-in `examples/server/recipes/*.json`,
+    the engine's own statement of which parts a model family needs.
+    Upstream data, read from the installed build's source at its tag;
+    never a list Eugene keeps. The library uses it to name an image
+    model's missing parts before a download, and links a hub repo to it
+    by the repo's `base_model` (`repoId`).
 
     """
 
-    engine: EngineKind
-    models: list[SupportedModel]
+    id: str = Field(
+        ...,
+        description="The recipe's own id (`flux1-dev`, `z-image-turbo`).",
+        min_length=1,
+    )
+    name: str = Field(..., description='Its own display name.')
+    description: str | None = None
+    modelUrl: str | None = Field(
+        None, description="The publisher's model page the recipe names (`model_url`)."
+    )
+    repoId: str | None = Field(
+        None,
+        description='The hub repo `modelUrl` names (`black-forest-labs/FLUX.1-dev`),\nwhen it names one: the repo a quantized or repacked model names\nas its `base_model`.\n',
+    )
+    slots: list[EngineRecipeSlot]
+    requiredAny: list[list[str]] | None = Field(
+        None,
+        description='Groups of slot ids of which at least one must be filled\n(`[["vae", "tae"]]`).\n',
+    )
+    features: list[str] | None = Field(
+        None,
+        description="The engine's feature names for the recipe (`ref_images` for an edit model).",
+    )
+    sizeMultiple: int | None = Field(
+        None, description='Width and height step, when the recipe sets one.', ge=1
+    )
+    defaults: dict[str, Any] | None = Field(
+        None,
+        description="The recipe's generation defaults, as the engine spells them (`steps`, `cfg_scale`, ...).",
+    )
+    build: str | None = Field(
+        None,
+        description='The engine build the recipe was read from (`master-1206-baf0da0`).',
+    )
 
 
 class EligibilityCandidate(BaseModel):
@@ -3140,6 +3226,23 @@ class PreparedProvenance(BaseModel):
     )
 
 
+class EngineModelList(BaseModel):
+    """
+    One engine's `supportedModels`, as a caller sends it to the
+    library's search (`CatalogueSearchRequest.engines`): the console the
+    picked node's, as it sends that node's `accepts` to the judge, so the
+    library calls no agent.
+
+    """
+
+    engine: EngineKind
+    models: list[SupportedModel]
+    recipes: list[EngineRecipe] | None = Field(
+        None,
+        description="The engine's recipes (`EngineDescriptor.recipes`, row 67a-2),\nfor the library's companion plan\n(`POST /v1/catalogue/companions`). Absent: none known.\n",
+    )
+
+
 class EngineFit(BaseModel):
     """
     One engine's answer to *does it fit in this node's memory*, by that
@@ -4259,6 +4362,10 @@ class DriverModel(BaseModel):
     )
     name: str | None = Field(
         None, description="The backend's display name for the model, when it gives one."
+    )
+    adapter: str | None = Field(
+        None,
+        description="Row 61: this entry is the driver's runtime model with the named\nLoRA adapter applied, and its `id` is `<model id>:<adapter>`.\nThe companion driver of a runtime that holds adapters\n(`RuntimeSpec.adapters`) lists one such entry for each adapter\nits engine reports loaded (llama-server's `/lora-adapters`,\nvLLM's `/v1/models`), or each one declared while the engine\ndoes not answer, so a stopped runtime can still be woken for\nit. A request for this `id` gets the adapter applied to that\nrequest only (llama-server: `lora: [{id, scale: 1}]`; vLLM:\nthe adapter's name as `model`); a request for the base `id`\ngets every adapter at scale 0. Absent on every other entry.\n",
     )
     upstreamId: str | None = Field(
         None,

@@ -614,3 +614,93 @@ async def test_a_runtimes_engine_load_is_read_off_its_agent(route_http: Any) -> 
     loads = {facts.name: facts.engine_load for facts in table.runtimes()}
     assert loads == {"qwen-a": 6, "qwen-b": None, "qwen-c": None}
     await table.aclose()
+
+
+# --- row 61: LoRA adapters -------------------------------------------------
+
+
+def _with_adapter(base: str, *adapters: str) -> dict[str, Any]:
+    """A companion's `/v1/info`: its model, and each adapter its engine holds."""
+    body = _info(base)
+    for name in adapters:
+        body["models"].append({"id": f"{base}:{name}", "adapter": name, "surfaces": ["chat"]})
+    return body
+
+
+def _two_replicas(route_http: Any, *, held_by_a: tuple[str, ...]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/components":
+            return httpx.Response(
+                200, json=_components(_driver_entry("a", 8081), _driver_entry("b", 8082))
+            )
+        if request.url.port == 8081:
+            return httpx.Response(200, json=_with_adapter("tiny", *held_by_a))
+        return httpx.Response(200, json=_info("tiny"))
+
+    runtimes = [
+        {**_runtime_entry("tiny-a", "tiny"), "adapters": [{"name": "poet", "path": "/m/poet"}]},
+        _runtime_entry("tiny-b", "tiny"),
+    ]
+    route_http(handler, runtimes=runtimes)
+
+
+async def test_an_adapter_routes_only_to_replicas_holding_it(route_http: Any) -> None:
+    _two_replicas(route_http, held_by_a=("poet",))
+    table = RoutingTable(agent_url="http://agent")
+    await table.refresh()
+
+    # Every request for the adapter reaches the one replica that holds it.
+    for _ in range(4):
+        client = table.pick(table.resolve("tiny:poet"))
+        assert client is not None
+        assert [c.name for c in client.candidates] == ["a"]
+    # The base model is still served by either.
+    assert [b.name for b in table.backends_for("tiny")] == ["a", "b"]
+
+    listed = {m.id: m for m in table.as_model_list()}
+    assert set(listed) == {"tiny", "tiny:poet"}
+    info = listed["tiny:poet"].x_eugene_plexus
+    assert info is not None
+    assert (info.adapter, info.base_model, info.drivers) == ("poet", "tiny", ["a"])
+    assert listed["tiny"].x_eugene_plexus is not None
+    assert listed["tiny"].x_eugene_plexus.adapter is None
+    await table.aclose()
+
+
+async def test_an_adapter_is_never_routed_to_another_base(route_http: Any) -> None:
+    """The adapter id names its base: another model's replicas never get it,
+    and the refusal names the runtimes that could load it."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/components":
+            return httpx.Response(
+                200, json=_components(_driver_entry("a", 8081), _driver_entry("b", 8082))
+            )
+        if request.url.port == 8081:
+            return httpx.Response(200, json=_with_adapter("tiny", "poet"))
+        return httpx.Response(200, json=_info("other"))
+
+    route_http(
+        handler, runtimes=[_runtime_entry("tiny-a", "tiny"), _runtime_entry("other-b", "other")]
+    )
+    table = RoutingTable(agent_url="http://agent")
+    await table.refresh()
+
+    assert table.backends_for("other:poet") == []
+    said = table.adapter_refusal("other:poet")
+    assert said is not None
+    assert "poet" in said and "other-b" in said and "tiny-a" not in said
+    # Not an adapter question at all: an unknown model, or a model id that
+    # merely contains a colon, is left to the ordinary refusal.
+    assert table.adapter_refusal("nothing:poet") is None
+    assert table.adapter_refusal("tiny:poet") is None
+    await table.aclose()
+
+
+async def test_a_stopped_runtime_declaring_the_adapter_keeps_its_tier(route_http: Any) -> None:
+    _two_replicas(route_http, held_by_a=())
+    table = RoutingTable(agent_url="http://agent")
+    await table.refresh()
+    assert table._declares_runtime("tiny:poet")
+    assert not table._declares_runtime("tiny:stranger")
+    await table.aclose()

@@ -299,6 +299,8 @@ class _RuntimeFacts:
     #: Row 14 (M4-LOAD): requests occupying the engine now from every client,
     #: from its agent's `engineLoad`. Only vLLM says; None otherwise.
     engine_load: int | None = None
+    #: Row 61: the names of the LoRA adapters it declares (`Runtime.adapters`).
+    adapters: tuple[str, ...] = ()
 
     @property
     def key(self) -> Key:
@@ -448,6 +450,28 @@ def _local_image_listing(caps: list[ImageCapabilities | None]) -> dict[str, Any]
         "max_height": local.maxHeight,
     }
     return {"image_local": {k: v for k, v in listing.items() if v is not None}}
+
+
+def _adapter_names(value: Any) -> tuple[str, ...]:
+    """Row 61: the adapter names off an agent's `Runtime.adapters`."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        str(item["name"])
+        for item in value
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+    )
+
+
+def _adapter_listing(model_id: str, backends: list[_Backend]) -> dict[str, Any]:
+    """Row 61: `adapter` and `base_model` for an adapter's id, as its
+    companions list it (`DriverModel.adapter`); nothing for any other."""
+    for backend in backends:
+        adapter = backend.model.adapter if backend.model is not None else None
+        suffix = f":{adapter}"
+        if adapter and model_id.endswith(suffix):
+            return {"adapter": adapter, "base_model": model_id[: -len(suffix)]}
+    return {}
 
 
 def _locality(backends: list[_Backend]) -> ModelLocality:
@@ -1801,6 +1825,7 @@ class RoutingTable:
                 context_pool=pool if isinstance(pool, int) and pool > 0 else None,
                 drain=entry["drain"] if isinstance(entry.get("drain"), dict) else None,
                 engine_load=load if isinstance(load, int) and load >= 0 else None,
+                adapters=_adapter_names(entry.get("adapters")),
             )
         return facts, True
 
@@ -2230,9 +2255,32 @@ class RoutingTable:
         `(node, name)` (R1.6) and the question is install-wide: one
         model on two machines is two entries, and either answers it.
         """
+        base, colon, adapter = model.rpartition(":")
         return any(
-            facts.alias == model or facts.name == model
+            facts.alias == model
+            or facts.name == model
+            # Row 61: `<alias>:<adapter>` is declared by a runtime holding it.
+            or (bool(colon) and adapter in facts.adapters and base in (facts.alias, facts.name))
             for facts in self._snapshot.runtimes.values()
+        )
+
+    def adapter_refusal(self, model: str) -> str | None:
+        """Row 61: why nothing serves `<base>:<adapter>`, naming the runtimes
+        of the base that could load it; None when `model` is not an adapter
+        of a model a local runtime serves (an unknown model, an account's id
+        that holds a colon, or an adapter some runtime does hold)."""
+        base, colon, adapter = model.rpartition(":")
+        if not colon or not base or not adapter or model in self._snapshot.by_model:
+            return None
+        runtimes = sorted(
+            {b.runtime.name for b in self._snapshot.by_model.get(base, []) if b.runtime is not None}
+        )
+        if not runtimes:
+            return None
+        return (
+            f"No runtime of {base} holds the adapter {adapter}. Runtimes that could load it: "
+            f"{', '.join(runtimes)}. Add it to their settings profile under Also load these "
+            "adapters, then start the runtime again."
         )
 
     def _order(
@@ -3022,6 +3070,7 @@ class RoutingTable:
                     owned_by=owner,
                     x_eugene_plexus=ModelRoutingInfo(
                         role=role_info(model_id),
+                        **_adapter_listing(model_id, backends),
                         drivers=[b.name for b in backends],
                         backends=sorted({_backend_kind(b) for b in backends}),
                         surfaces=[Surface(value) for value in resolution.surfaces()],

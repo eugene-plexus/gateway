@@ -640,6 +640,38 @@ class LoraStackEntry(BaseModel):
     )
 
 
+class AdapterEntry(BaseModel):
+    """
+    One LoRA adapter a language model's runtime holds beside its base
+    (row 61). Unlike an image model's LoRA stack (`LoraStackEntry`),
+    an adapter is not applied to every request: the engine loads it
+    and applies it only to a request for `<model alias>:<name>`. A
+    request for the model's own alias gets the base model alone. The
+    same shape on a profile (`ModelProfileSpec.adapters`) and a
+    runtime (`RuntimeSpec.adapters`), so composing one into the other
+    is a copy.
+
+    """
+
+    name: str = Field(
+        ...,
+        description="What a client adds to the model's alias to ask for this\nadapter: `<alias>:<name>` on `GET /v1/models`. Unique within\none profile or runtime. No `:` or `/`, so the joined id reads\none way.\n",
+        max_length=64,
+        min_length=1,
+        pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$',
+    )
+    path: str = Field(
+        ...,
+        description='The adapter, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora` and whose `lora.task` is\n`text`): a GGUF adapter file for llama.cpp, an adapter folder\n(`adapter_config.json`) for vLLM. A node resolves it to its\nown spelling at every spawn.\n',
+        min_length=1,
+    )
+    rank: int | None = Field(
+        None,
+        description="The adapter's rank, as the library read it\n(`LoraDetail.rank`). vLLM must be told the largest rank it\nwill load (`--max-lora-rank`); llama.cpp reads it from the\nfile and ignores this.\n",
+        ge=1,
+    )
+
+
 class MlxQuantizationRule(StrEnum):
     """
     The one marker the library reads that decides an engine: a
@@ -888,17 +920,71 @@ class SupportedModel(BaseModel):
     )
 
 
-class EngineModelList(BaseModel):
+class EngineRecipeSlot(BaseModel):
     """
-    One engine's `supportedModels`, as a caller sends it to the
-    library's search (`CatalogueSearchRequest.engines`): the console the
-    picked node's, as it sends that node's `accepts` to the judge, so the
-    library calls no agent.
+    One part a recipe loads, as the engine declares it (row 67a-2).
+    """
+
+    id: str = Field(
+        ...,
+        description="The engine's slot id (`diffusion_model`, `vae`, `llm`, `t5xxl`, ...), the keys of `ImageSlotFiles`.",
+        min_length=1,
+    )
+    required: bool | None = Field(
+        False, description='The model does not start without a file in this slot.'
+    )
+    label: str | None = Field(
+        None,
+        description='The engine\'s own words for the part, when it gives some ("Qwen 3 Text Encoder").',
+    )
+
+
+class EngineRecipe(BaseModel):
+    """
+    One model-loading recipe an engine declares (row 67a-2):
+    stable-diffusion.cpp's built-in `examples/server/recipes/*.json`,
+    the engine's own statement of which parts a model family needs.
+    Upstream data, read from the installed build's source at its tag;
+    never a list Eugene keeps. The library uses it to name an image
+    model's missing parts before a download, and links a hub repo to it
+    by the repo's `base_model` (`repoId`).
 
     """
 
-    engine: EngineKind
-    models: list[SupportedModel]
+    id: str = Field(
+        ...,
+        description="The recipe's own id (`flux1-dev`, `z-image-turbo`).",
+        min_length=1,
+    )
+    name: str = Field(..., description='Its own display name.')
+    description: str | None = None
+    modelUrl: str | None = Field(
+        None, description="The publisher's model page the recipe names (`model_url`)."
+    )
+    repoId: str | None = Field(
+        None,
+        description='The hub repo `modelUrl` names (`black-forest-labs/FLUX.1-dev`),\nwhen it names one: the repo a quantized or repacked model names\nas its `base_model`.\n',
+    )
+    slots: list[EngineRecipeSlot]
+    requiredAny: list[list[str]] | None = Field(
+        None,
+        description='Groups of slot ids of which at least one must be filled\n(`[["vae", "tae"]]`).\n',
+    )
+    features: list[str] | None = Field(
+        None,
+        description="The engine's feature names for the recipe (`ref_images` for an edit model).",
+    )
+    sizeMultiple: int | None = Field(
+        None, description='Width and height step, when the recipe sets one.', ge=1
+    )
+    defaults: dict[str, Any] | None = Field(
+        None,
+        description="The recipe's generation defaults, as the engine spells them (`steps`, `cfg_scale`, ...).",
+    )
+    build: str | None = Field(
+        None,
+        description='The engine build the recipe was read from (`master-1206-baf0da0`).',
+    )
 
 
 class EligibilityCandidate(BaseModel):
@@ -2294,9 +2380,15 @@ class LibraryItemKind(StrEnum):
     * `lora` — a LoRA (low-rank adapter): weights applied on top of a
       base model, never run alone (`LoraDetail`). An image model's
       LoRAs are applied from a profile's stack
-      (`ModelProfileSpec.loras`). The same kind is meant for a language
-      model's adapters (row 61): a GGUF with `general.type` `adapter`
-      and a safetensors adapter folder, listed under their base.
+      (`ModelProfileSpec.loras`). A language model's adapters (row 61)
+      are this kind too, with `lora.task` `text`: a GGUF with
+      `general.type` `adapter`, and a safetensors adapter folder
+      (`adapter_config.json` and its weights, no base weights). They
+      are held beside their base by a profile's `adapters`, and
+      `lora.baseModelIds` names the Library models they apply to.
+      The task decides which list offers a LoRA: a `text` one is never
+      offered to an image model's stack, an `image_generation` one
+      never to a language model's adapters.
     * `component` — one part of an image model that is not a model by
       itself: a single-file VAE or text encoder (`ComponentDetail`).
       It fills a slot of an image model (`ImageSlotFiles`). A text
@@ -2396,8 +2488,9 @@ class LoraFamilySource(StrEnum):
 
 class LoraDetail(BaseModel):
     """
-    A LoRA's facts (row 67a), on an item whose `kind` is `lora`. Written
-    to serve a language model's adapters too (row 61).
+    A LoRA's facts (row 67a), on an item whose `kind` is `lora`. A
+    language model's adapter (row 61) has `task` `text` and
+    `baseModelIds`.
 
     """
 
@@ -2412,10 +2505,16 @@ class LoraDetail(BaseModel):
     familySource: LoraFamilySource | None = None
     baseModel: str | None = Field(
         None,
-        description="The base model's name as the file's metadata gives it, when it gives one.",
+        description="The base model's name as the file's metadata gives it, when it\ngives one (`general.base_model.0.name` in a GGUF,\n`base_model_name_or_path` in `adapter_config.json`).\n",
     )
     rank: int | None = Field(
-        None, description="The adapter's rank, from its tensor shapes.", ge=1
+        None,
+        description="The adapter's rank, from its tensor shapes, or `r` in\n`adapter_config.json`.\n",
+        ge=1,
+    )
+    baseModelIds: list[str] | None = Field(
+        None,
+        description='Row 61, a language model\'s adapter only: the `id` of every\nLibrary model it applies to, found at each scan. A Library\nmodel is a base when it is a `model` whose `task` is `text`\nand either\n* the adapter is a GGUF and the model is a GGUF with the same\n  `general.architecture`, `<arch>.block_count` and\n  `<arch>.embedding_length`: the shape llama.cpp checks when it\n  loads an adapter, so every quant of one base matches; or\n* its `name`, `displayName` or `safetensors.repoId` is the\n  base the adapter\'s metadata names (the last part of the\n  name, case-folded).\n\nEmpty: "base not in your Library". Saving a profile refuses an\nadapter, naming both, when the adapter is known not to fit the\nprofile\'s model: a GGUF adapter whose shape differs from a GGUF\nmodel\'s, or a list that is not empty and leaves the model out.\nOtherwise the profile may hold it, and the engine decides when\nit loads.\n',
     )
 
 
@@ -2729,10 +2828,10 @@ class SkipReason(StrEnum):
       model named as a draft.
     * `shard_member` — part 2..N of a split model, accounted for on
       the entry that owns part 1.
-    * `adapter` — a LoRA or similar (`adapter_config.json` plus
-      `adapter_model.safetensors`, and no base weights). Not
-      modelled yet; `--lora` in `extraArgs` covers anyone who needs
-      it now.
+    * `adapter` — an adapter folder a custom format reader claims
+      and cannot list. Since row 61 a safetensors adapter folder
+      (`adapter_config.json` plus `adapter_model.safetensors`, and
+      no base weights) is an item of kind `lora`, not skipped.
     * `older_revision` — a HuggingFace cache snapshot that is not
       the one `refs/main` names. Those caches keep one directory per
       revision, so without this a single model appears once per
@@ -2888,40 +2987,6 @@ class CatalogueSortDirection(StrEnum):
     desc = 'desc'
 
 
-class CatalogueSearchRequest(BaseModel):
-    """
-    `POST /v1/catalogue/search` (LS4). The filters mean what they
-    mean on `GET`, for every source.
-
-    """
-
-    q: str | None = Field(
-        None,
-        description="Free text, or a pasted repo link (looked up, as on `GET`).\nAbsent: every source's listing by `sort`.\n",
-    )
-    format: ModelFormat | None = None
-    author: str | None = None
-    sort: CatalogueSort | None = None
-    direction: CatalogueSortDirection | None = 'desc'
-    limit: int | None = Field(
-        25,
-        description="Rows per hub source. An engine's list is never cut short.",
-        ge=1,
-        le=100,
-    )
-    cursor: str | None = Field(
-        None,
-        description="A previous answer's `nextCursor`: this library's own token,\nnaming each hub's continuation, never a hub's raw cursor.\n",
-    )
-    sources: list[str] | None = Field(
-        None, description='Which sources to search, by id. Absent: every enabled one.'
-    )
-    engines: list[EngineModelList] | None = Field(
-        None,
-        description="The engines' lists for the `engine_list` sources: the picked\nnode's `EngineDescriptor.supportedModels`, as its agent reports\nthem. Absent: those sources list nothing, and say so.\n",
-    )
-
-
 class GateKind(StrEnum):
     """
     Whether upstream restricts the *bytes*. `open` is unrestricted;
@@ -2984,6 +3049,10 @@ class CatalogueFile(BaseModel):
         description='For the small non-LFS files — `config.json`, the tokenizer\nfiles, the safetensors index — which have no content digest\nupstream. They are still verifiable:\n`sha1("blob <len>\\0" + bytes)`, checked exactly against a\nreal repo. Between this and `sha256` every file has\nsomething to check, so nothing is written unverified.\n',
     )
     role: ModelFileRole | None = None
+    slot: str | None = Field(
+        None,
+        description="For an image model's part (`role` `vae` or `text_encoder`, row\n67a-2): the engine slot it most likely fills (`vae`, `tae`,\n`llm`, `t5xxl`, `clip_l`, `clip_g`), from its folder or its own\ntensors. A guess the person can override.\n",
+    )
     draftKind: DraftKind | None = Field(
         None,
         description='For a file in CatalogueModel.draftFiles, its kind by its name prefix (mtp-, draft-, dflash-, dspark-, eagle3-). The scan reads the header after the download, and the header decides.\n',
@@ -2992,6 +3061,132 @@ class CatalogueFile(BaseModel):
         None,
         description='Whether upstream stores this through LFS. Decides which\ndigest is present, and also which redirect shape the\ndownload meets — a 302 to a signed CDN URL for LFS, a 307\nto an internal path for the rest, both mandatory to follow.\n',
     )
+
+
+class CatalogueCompanionOrigin(StrEnum):
+    """
+    Where an offer for a part comes from (row 67a-2), in the order they
+    are offered: a file already in the Library, the model's own repo,
+    the publisher's repo, a hub search.
+
+    """
+
+    library = 'library'
+    same_repo = 'same_repo'
+    publisher_repo = 'publisher_repo'
+    hub_search = 'hub_search'
+
+
+class CatalogueRecipeMatch(StrEnum):
+    """
+    How a repo was linked to an engine's recipe: the card's
+    `base_model` is the recipe's repo, or the repo is the recipe's repo
+    itself.
+
+    """
+
+    base_model = 'base_model'
+    repo = 'repo'
+
+
+class CatalogueCompanionRecipe(BaseModel):
+    """
+    The engine recipe a candidate was linked to.
+    """
+
+    engine: EngineKind
+    id: str
+    name: str | None = None
+    repoId: str | None = None
+    matchedBy: CatalogueRecipeMatch
+    build: str | None = Field(
+        None, description='The engine build the recipe was read from.'
+    )
+
+
+class CatalogueCompanionOffer(BaseModel):
+    """
+    One file that can fill a part (row 67a-2).
+    """
+
+    id: str = Field(
+        ...,
+        description="Stable within the plan's inputs; what `CatalogueCompanionRequest.choose` names.",
+    )
+    origin: CatalogueCompanionOrigin
+    repo: str | None = Field(
+        None,
+        description='The hub repo the file is in. Absent for a Library file that matched no repo.',
+    )
+    source: str | None = None
+    revision: str | None = None
+    file: CatalogueFile | None = Field(
+        None, description='The file in `repo`. Absent for a Library file.'
+    )
+    modelId: str | None = Field(
+        None, description='The Library item it is, for a `library` offer.'
+    )
+    path: str | None = Field(
+        None,
+        description='The Library path, for a `library` offer: nothing to download.',
+    )
+    sizeBytes: int | None = Field(None, ge=0)
+    license: str | None = None
+    gated: GateKind | None = None
+    note: str | None = Field(
+        None,
+        description='Words for the person ("the publisher\'s VAE", "found by a hub\nsearch for Qwen 3 4B; stable-diffusion.cpp checks it when it\nloads").\n',
+    )
+
+
+class CatalogueCompanionSlot(BaseModel):
+    """
+    One part of the model, and what can fill it (row 67a-2).
+    """
+
+    id: str = Field(
+        ..., description="The engine's slot id (`vae`, `llm`, `t5xxl`, ...)."
+    )
+    label: str | None = Field(
+        None,
+        description='The engine\'s words for it ("Qwen 3 Text Encoder"), else none.',
+    )
+    kind: ComponentRole
+    required: bool | None = Field(
+        False,
+        description='The model does not start without it, alone or with the others of `anyOf`.',
+    )
+    anyOf: list[str] | None = Field(
+        None,
+        description='Other slot ids that fill the same need (`tae` for `vae`); one of them is enough.',
+    )
+    bundled: bool | None = Field(
+        False,
+        description="The model's own file carries this part (a whole checkpoint's VAE): nothing to add.",
+    )
+    offers: list[CatalogueCompanionOffer] | None = Field(
+        None, description='Every offer, in the order of `CatalogueCompanionOrigin`.'
+    )
+    chosen: str | None = Field(
+        None,
+        description='The `id` of the offer the downloads fetch or the profile names. Absent: none.',
+    )
+    need: str | None = Field(
+        None,
+        description='When a required part has no offer: what to add, in words\n("needs a Qwen 3 Text Encoder").\n',
+    )
+
+
+class CatalogueLicense(BaseModel):
+    """
+    One repo's licence, shown before a download (row 67a-2).
+    """
+
+    repo: str
+    license: str | None = None
+    licenseName: str | None = None
+    licenseLink: str | None = None
+    gated: GateKind | None = None
 
 
 class CatalogueRecommendation(BaseModel):
@@ -3152,44 +3347,6 @@ class CatalogueCard(BaseModel):
         description="The card's YAML front matter as upstream parsed it: license,\nbase model, tags. Structured, so a UI can show the license\nwithout regexing prose.\n",
     )
     fetchedAt: AwareDatetime | None = None
-
-
-class DownloadSpec(BaseModel):
-    """
-    What to fetch and where to put it. The file list is explicit
-    rather than inferred from the repo: "download the model" has to
-    mean something exact by the time it reaches the transfer loop,
-    and the catalogue detail response has already grouped the repo
-    into candidates whose `files` can be passed straight through.
-
-    """
-
-    repo: str = Field(..., description='Upstream repo id.')
-    source: str | None = Field(
-        None,
-        description="The `hf_hub` source to fetch from (`CatalogueSource.id`, a\nsearch result's `hubSource`, LS4). Absent: the first enabled\n`hf_hub` source. Kept on the record, so a resume asks the same\nhub with the same token.\n",
-    )
-    revision: str | None = Field(
-        'main',
-        description='Resolved to a commit at start and pinned for the life of\nthe download, so a resume days later fetches the same bytes\nit began with.\n',
-    )
-    files: list[str] = Field(
-        ...,
-        description='Repo-relative paths. Every shard of a split candidate, the\nprojector if the operator wants vision, and for safetensors\nthe sidecars as well as the weights. Take these from\n`CatalogueCandidate.files`, `CatalogueModel.projectors` and\n`CatalogueModel.draftFiles`.\n',
-        min_length=1,
-    )
-    root: str | None = Field(
-        None,
-        description='Which configured model root to write under. Must be one of\nthem — this component will not write outside the\ndirectories the operator nominated. Defaults to the first,\nwhich is what the `path_list` config type has promised\nsince M2.\n',
-    )
-    subdirectory: str | None = Field(
-        None,
-        description='Relative destination under `root`, overriding the configured\nlayout. Path traversal is rejected; the result must stay\ninside the root.\n',
-    )
-    filename: str | None = Field(
-        None,
-        description='Override the written name of the **single-file** case. Rarely\nwanted: the upstream name is what the operator recognises,\nwhat the library will call it, and what\n`Runtime.modelAlias` defaults to — plainly-named files are\nthe point. Rejected when `files` holds more than one entry,\nbecause renaming one shard of a set breaks the set.\n',
-    )
 
 
 class DownloadState(StrEnum):
@@ -3703,6 +3860,23 @@ class PreparedProvenance(BaseModel):
     )
 
 
+class EngineModelList(BaseModel):
+    """
+    One engine's `supportedModels`, as a caller sends it to the
+    library's search (`CatalogueSearchRequest.engines`): the console the
+    picked node's, as it sends that node's `accepts` to the judge, so the
+    library calls no agent.
+
+    """
+
+    engine: EngineKind
+    models: list[SupportedModel]
+    recipes: list[EngineRecipe] | None = Field(
+        None,
+        description="The engine's recipes (`EngineDescriptor.recipes`, row 67a-2),\nfor the library's companion plan\n(`POST /v1/catalogue/companions`). Absent: none known.\n",
+    )
+
+
 class EngineFit(BaseModel):
     """
     One engine's answer to *does it fit in this node's memory*, by that
@@ -4094,6 +4268,7 @@ class ModelProfile(BaseModel):
     env: dict[str, str] | None = None
     slots: dict[str, str] | None = Field(None, min_length=1)
     loras: list[LoraStackEntry] | None = None
+    adapters: list[AdapterEntry] | None = None
     notes: str | None = None
     builtBy: ProfileBuiltBy | None = Field(
         None,
@@ -4113,6 +4288,48 @@ class SkippedPath(BaseModel):
     detail: str | None = Field(
         None,
         description='Specifics — which model a projector belongs to, which entry\na shard is part of, what the header parser objected to.\n',
+    )
+
+
+class CatalogueSearchRequest(BaseModel):
+    """
+    `POST /v1/catalogue/search` (LS4). The filters mean what they
+    mean on `GET`, for every source.
+
+    """
+
+    q: str | None = Field(
+        None,
+        description="Free text, or a pasted repo link (looked up, as on `GET`).\nAbsent: every source's listing by `sort`.\n",
+    )
+    format: ModelFormat | None = None
+    task: ModelTask | None = Field(
+        None,
+        description="What the models do (row 67a-2). `image_generation` asks each hub\nfor its text-to-image and image-to-image repos (Hugging Face's\n`pipeline_tag`), every one it has, with no list of ours: a repo\npublished today is found today. Absent: no task filter, as\nbefore. A hub's `nextCursor` continues each task's listing.\n",
+    )
+    kind: LibraryItemKind | None = Field(
+        None,
+        description="`lora`: LoRA repos only (the hub's `lora` tag), with `task` when\ngiven. Absent or `model`: no filter.\n",
+    )
+    author: str | None = None
+    sort: CatalogueSort | None = None
+    direction: CatalogueSortDirection | None = 'desc'
+    limit: int | None = Field(
+        25,
+        description="Rows per hub source. An engine's list is never cut short.",
+        ge=1,
+        le=100,
+    )
+    cursor: str | None = Field(
+        None,
+        description="A previous answer's `nextCursor`: this library's own token,\nnaming each hub's continuation, never a hub's raw cursor.\n",
+    )
+    sources: list[str] | None = Field(
+        None, description='Which sources to search, by id. Absent: every enabled one.'
+    )
+    engines: list[EngineModelList] | None = Field(
+        None,
+        description="The engines' lists for the `engine_list` sources: the picked\nnode's `EngineDescriptor.supportedModels`, as its agent reports\nthem. Absent: those sources list nothing, and say so.\n",
     )
 
 
@@ -4161,6 +4378,13 @@ class CatalogueSearchResult(BaseModel):
     pipelineTag: str | None = Field(
         None, description="Upstream's task label, e.g. `text-generation`."
     )
+    task: ModelTask | None = Field(
+        None,
+        description="What the repo's models do, from its task label and library\n(row 67a-2): `image_generation` for a `text-to-image` or\n`image-to-image` repo, or a `diffusers` one. Absent: `text`.\n",
+    )
+    kind: LibraryItemKind | None = Field(
+        None, description='`lora` for a repo tagged `lora`. Absent: `model`.'
+    )
     libraryName: str | None = None
     license: str | None = None
     tags: list[str] | None = None
@@ -4169,6 +4393,46 @@ class CatalogueSearchResult(BaseModel):
         None,
         description='Worth showing next to popularity: a repo with millions of\ndownloads and no change in a year is a different\nproposition from one updated last week.\n',
     )
+
+
+class CatalogueCompanionRequest(BaseModel):
+    """
+    `POST /v1/catalogue/companions` (row 67a-2): one image-model candidate.
+    """
+
+    repo: str = Field(..., description='The repo the candidate is in.')
+    source: str | None = Field(
+        None,
+        description='The `hf_hub` source (`CatalogueSource.id`). Absent: the first enabled one.',
+    )
+    revision: str | None = 'main'
+    files: list[str] = Field(
+        ...,
+        description="The candidate's `files`, the weights first, as `CatalogueCandidate.files` lists them.",
+        min_length=1,
+    )
+    engines: list[EngineModelList] | None = Field(
+        None,
+        description="The picked node's engines with their recipes\n(`EngineModelList.recipes`). Absent or without recipes: the\nparts are the ones the model's own files show.\n",
+    )
+    choose: dict[str, str] | None = Field(
+        None,
+        description="The person's choice for a part, by slot id: an offer's `id`\nfrom an earlier answer. A slot not named takes the first offer.\n",
+    )
+    root: str | None = Field(
+        None,
+        description='The Library folder the model goes to (`DownloadSpec.root`). Absent: the first.',
+    )
+    subdirectory: str | None = Field(
+        None,
+        description="Its folder under `root` (`DownloadSpec.subdirectory`). Absent:\nthe folder the configured layout gives the model's repo. Every\npart downloaded with it lands in the same folder, so the scan\npairs them.\n",
+    )
+    vramBytes: int | None = Field(
+        None,
+        description="The memory to fit the set in, as `GET /v1/catalogue/model` takes it. Absent: this host's.",
+        ge=0,
+    )
+    ramBytes: int | None = Field(None, ge=0)
 
 
 class DownloadFile(BaseModel):
@@ -4762,7 +5026,7 @@ class ModelProfileSpec(BaseModel):
     )
     extraArgs: list[str] | None = Field(
         None,
-        description='Verbatim extra arguments, for the long tail a curated\nsurface always misses. `--lora` lives here, which is why\nadapters are not modelled as their own thing yet.\n',
+        description="Verbatim extra arguments, for the long tail a curated\nsurface always misses. A language model's LoRA adapters have\ntheir own field since row 61 (`adapters`).\n",
     )
     env: dict[str, str] | None = Field(
         None,
@@ -4776,6 +5040,10 @@ class ModelProfileSpec(BaseModel):
     loras: list[LoraStackEntry] | None = Field(
         None,
         description='For an image model (row 67a): the LoRAs applied to every image\nthis profile makes, in order, each with its weight. Any length.\nCopied onto `RuntimeSpec.loras` verbatim.\n',
+    )
+    adapters: list[AdapterEntry] | None = Field(
+        None,
+        description='For a language model on llama.cpp or vLLM (row 61): "Also load\nthese adapters". Each is loaded beside the base and applied\nonly to a request for `<alias>:<name>`. Copied onto\n`RuntimeSpec.adapters` verbatim.\n\nChecked when saved, and refused naming the adapter and the\nmodel: an item that is not a `lora` with `lora.task` `text`;\none whose base is known to be another model\n(`LoraDetail.baseModelIds`); the wrong format for the engine\n(llama.cpp loads a GGUF adapter, vLLM an adapter folder); an\nengine that loads no adapters; two with one name.\n',
     )
     notes: str | None = Field(
         None,
@@ -4873,6 +5141,17 @@ class CatalogueCandidate(BaseModel):
         description='What to show in the list: the quant tier for GGUF\n(`Q4_K_M`, `UD-IQ3_XXS`), or the variant directory for a\nsafetensors repo.\n',
     )
     format: ModelFormat
+    kind: LibraryItemKind | None = Field(
+        None, description='`lora` for a LoRA file (row 67a-2). Absent: `model`.'
+    )
+    task: ModelTask | None = Field(
+        None,
+        description="`image_generation` for an image model's weights (row 67a-2). Absent: `text`.",
+    )
+    keepFolders: bool | None = Field(
+        False,
+        description="The files only work in the repo's own folders (a diffusers\nfolder: `unet/`, `vae/`, `text_encoder/`, each with its own\n`config.json`). Pass it to `DownloadSpec.keepFolders`.\n",
+    )
     files: list[CatalogueFile] = Field(
         ...,
         description='Every file this candidate needs, in the order a download\nshould fetch them. For a split GGUF, all shards. For\nsafetensors, the weights **and** the sidecars — `config.json`\nand the tokenizer files are not optional. Pass these\nstraight to `DownloadSpec.files`.\n',
@@ -5029,6 +5308,52 @@ class CataloguePreflight(BaseModel):
     )
 
 
+class DownloadSpec(BaseModel):
+    """
+    What to fetch and where to put it. The file list is explicit
+    rather than inferred from the repo: "download the model" has to
+    mean something exact by the time it reaches the transfer loop,
+    and the catalogue detail response has already grouped the repo
+    into candidates whose `files` can be passed straight through.
+
+    """
+
+    repo: str = Field(..., description='Upstream repo id.')
+    source: str | None = Field(
+        None,
+        description="The `hf_hub` source to fetch from (`CatalogueSource.id`, a\nsearch result's `hubSource`, LS4). Absent: the first enabled\n`hf_hub` source. Kept on the record, so a resume asks the same\nhub with the same token.\n",
+    )
+    revision: str | None = Field(
+        'main',
+        description='Resolved to a commit at start and pinned for the life of\nthe download, so a resume days later fetches the same bytes\nit began with.\n',
+    )
+    files: list[str] = Field(
+        ...,
+        description='Repo-relative paths. Every shard of a split candidate, the\nprojector if the operator wants vision, and for safetensors\nthe sidecars as well as the weights. Take these from\n`CatalogueCandidate.files`, `CatalogueModel.projectors` and\n`CatalogueModel.draftFiles`.\n',
+        min_length=1,
+    )
+    root: str | None = Field(
+        None,
+        description='Which configured model root to write under. Must be one of\nthem — this component will not write outside the\ndirectories the operator nominated. Defaults to the first,\nwhich is what the `path_list` config type has promised\nsince M2.\n',
+    )
+    subdirectory: str | None = Field(
+        None,
+        description='Relative destination under `root`, overriding the configured\nlayout. Path traversal is rejected; the result must stay\ninside the root.\n',
+    )
+    filename: str | None = Field(
+        None,
+        description='Override the written name of the **single-file** case. Rarely\nwanted: the upstream name is what the operator recognises,\nwhat the library will call it, and what\n`Runtime.modelAlias` defaults to — plainly-named files are\nthe point. Rejected when `files` holds more than one entry,\nbecause renaming one shard of a set breaks the set.\n',
+    )
+    keepFolders: bool | None = Field(
+        False,
+        description='Write each file at its repo path under the destination\n(`unet/diffusion_pytorch_model.safetensors`), not by its name\nalone (row 67a-2). For a folder layout whose parts share names\n(a diffusers folder: a `config.json` in every subfolder), which\n`CatalogueCandidate.keepFolders` says. Off, two files with one\nname are refused before a byte moves, naming both.\n',
+    )
+    profile: ModelProfileSpec | None = Field(
+        None,
+        description="A profile to save for the model this download becomes, once it\nis in the Library (row 67a-2): how an image model gets a part\nthe Library already holds in another folder\n(`CatalogueCompanionPlan.downloads`). Saved with the same checks\nas `POST /v1/models/{id}/profiles`; a profile of that name\nalready on the model is kept unchanged. A failure to save it is\nthe download's `message`, never a failed download.\n",
+    )
+
+
 class Download(BaseModel):
     """
     One transfer job over N files. Records persist after they finish;
@@ -5082,6 +5407,10 @@ class Download(BaseModel):
     )
     message: str | None = Field(
         None, description='What the current phase is doing, for the progress dialog.'
+    )
+    profile: ModelProfileSpec | None = Field(
+        None,
+        description='`DownloadSpec.profile`, kept until the model is in the Library\nand the profile is saved (row 67a-2).\n',
     )
 
 
@@ -5203,8 +5532,32 @@ class CatalogueModel(BaseModel):
     likes: int | None = Field(None, ge=0)
     trendingScore: float | None = None
     license: str | None = None
+    licenseName: str | None = Field(
+        None,
+        description="The card's own name for a licence that is not a standard one\n(`license: other`), e.g. `flux-1-dev-non-commercial-license`.\nShown before a download (row 67a-2).\n",
+    )
+    licenseLink: str | None = Field(
+        None,
+        description='Where the card says the licence text is, as written (a URL or a file in the repo).',
+    )
     tags: list[str] | None = None
     pipelineTag: str | None = None
+    task: ModelTask | None = Field(
+        None,
+        description="What the repo's models do (row 67a-2): `image_generation` for a\ntext-to-image or image-to-image repo, a `diffusers` repo, or one\nwith a `model_index.json`. Absent: `text`. An image repo's files\nare grouped as diffusion candidates and `companions`.\n",
+    )
+    kind: LibraryItemKind | None = Field(
+        None,
+        description='`lora` for a LoRA repo: each LoRA file is a candidate. Absent: `model`.',
+    )
+    baseModels: list[str] | None = Field(
+        None,
+        description="The repos the card names as `base_model`: the publisher's repo\na quantized or repacked model comes from. The companion plan\nlinks a model to an engine's recipe by it.\n",
+    )
+    companions: list[CatalogueFile] | None = Field(
+        None,
+        description="An image repo's parts that are not a model by themselves (row\n67a-2): VAEs and text encoders, each with its `role` and the\n`slot` it fills, read from its folder or its own tensors. Like\n`projectors`, never a candidate; the companion plan offers them\nfor a model's missing parts.\n",
+    )
     libraryName: str | None = None
     createdAt: AwareDatetime | None = None
     lastModified: AwareDatetime | None = None
@@ -5251,6 +5604,40 @@ class CatalogueModel(BaseModel):
         None,
         description='Things to say before a download starts: the repo is gated,\nnothing here fits, the only thing that fits is a very low\nquant, upstream metadata was unreadable so the fit is a\nsize estimate.\n',
     )
+
+
+class CatalogueCompanionPlan(BaseModel):
+    """
+    `POST /v1/catalogue/companions`: each part of the model, its offers,
+    and what one click starts.
+
+    """
+
+    repo: str
+    revision: str | None = None
+    layout: ImageModelLayout | None = Field(
+        None,
+        description="How the candidate's files are laid out, as their names and tensors show.",
+    )
+    family: str | None = Field(
+        None,
+        description='The family its tensors or GGUF architecture show, when they show one.',
+    )
+    recipe: CatalogueCompanionRecipe | None = Field(
+        None, description='The engine recipe the candidate was linked to. Absent: none.'
+    )
+    slots: list[CatalogueCompanionSlot] = Field(
+        ..., description="Every part besides the model's own weights."
+    )
+    downloads: list[DownloadSpec] = Field(
+        ...,
+        description="What one click starts, in order: the candidate first, then one\ndownload for each other repo a chosen offer is in, each into\nthe candidate's folder so the scan pairs them. When a chosen\noffer is a Library file elsewhere, the candidate's download\ncarries a `profile` naming it.\n",
+    )
+    licenses: list[CatalogueLicense] | None = Field(
+        None,
+        description='The licence of every repo in `downloads`, to show before the click.',
+    )
+    warnings: list[str] | None = None
 
 
 class StarterSet(BaseModel):

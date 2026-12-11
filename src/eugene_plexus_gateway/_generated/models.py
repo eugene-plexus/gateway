@@ -964,6 +964,38 @@ class LoraStackEntry(BaseModel):
     )
 
 
+class AdapterEntry(BaseModel):
+    """
+    One LoRA adapter a language model's runtime holds beside its base
+    (row 61). Unlike an image model's LoRA stack (`LoraStackEntry`),
+    an adapter is not applied to every request: the engine loads it
+    and applies it only to a request for `<model alias>:<name>`. A
+    request for the model's own alias gets the base model alone. The
+    same shape on a profile (`ModelProfileSpec.adapters`) and a
+    runtime (`RuntimeSpec.adapters`), so composing one into the other
+    is a copy.
+
+    """
+
+    name: str = Field(
+        ...,
+        description="What a client adds to the model's alias to ask for this\nadapter: `<alias>:<name>` on `GET /v1/models`. Unique within\none profile or runtime. No `:` or `/`, so the joined id reads\none way.\n",
+        max_length=64,
+        min_length=1,
+        pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$',
+    )
+    path: str = Field(
+        ...,
+        description='The adapter, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora` and whose `lora.task` is\n`text`): a GGUF adapter file for llama.cpp, an adapter folder\n(`adapter_config.json`) for vLLM. A node resolves it to its\nown spelling at every spawn.\n',
+        min_length=1,
+    )
+    rank: int | None = Field(
+        None,
+        description="The adapter's rank, as the library read it\n(`LoraDetail.rank`). vLLM must be told the largest rank it\nwill load (`--max-lora-rank`); llama.cpp reads it from the\nfile and ignores this.\n",
+        ge=1,
+    )
+
+
 class MlxQuantizationRule(StrEnum):
     """
     The one marker the library reads that decides an engine: a
@@ -1212,17 +1244,71 @@ class SupportedModel(BaseModel):
     )
 
 
-class EngineModelList(BaseModel):
+class EngineRecipeSlot(BaseModel):
     """
-    One engine's `supportedModels`, as a caller sends it to the
-    library's search (`CatalogueSearchRequest.engines`): the console the
-    picked node's, as it sends that node's `accepts` to the judge, so the
-    library calls no agent.
+    One part a recipe loads, as the engine declares it (row 67a-2).
+    """
+
+    id: str = Field(
+        ...,
+        description="The engine's slot id (`diffusion_model`, `vae`, `llm`, `t5xxl`, ...), the keys of `ImageSlotFiles`.",
+        min_length=1,
+    )
+    required: bool | None = Field(
+        False, description='The model does not start without a file in this slot.'
+    )
+    label: str | None = Field(
+        None,
+        description='The engine\'s own words for the part, when it gives some ("Qwen 3 Text Encoder").',
+    )
+
+
+class EngineRecipe(BaseModel):
+    """
+    One model-loading recipe an engine declares (row 67a-2):
+    stable-diffusion.cpp's built-in `examples/server/recipes/*.json`,
+    the engine's own statement of which parts a model family needs.
+    Upstream data, read from the installed build's source at its tag;
+    never a list Eugene keeps. The library uses it to name an image
+    model's missing parts before a download, and links a hub repo to it
+    by the repo's `base_model` (`repoId`).
 
     """
 
-    engine: EngineKind
-    models: list[SupportedModel]
+    id: str = Field(
+        ...,
+        description="The recipe's own id (`flux1-dev`, `z-image-turbo`).",
+        min_length=1,
+    )
+    name: str = Field(..., description='Its own display name.')
+    description: str | None = None
+    modelUrl: str | None = Field(
+        None, description="The publisher's model page the recipe names (`model_url`)."
+    )
+    repoId: str | None = Field(
+        None,
+        description='The hub repo `modelUrl` names (`black-forest-labs/FLUX.1-dev`),\nwhen it names one: the repo a quantized or repacked model names\nas its `base_model`.\n',
+    )
+    slots: list[EngineRecipeSlot]
+    requiredAny: list[list[str]] | None = Field(
+        None,
+        description='Groups of slot ids of which at least one must be filled\n(`[["vae", "tae"]]`).\n',
+    )
+    features: list[str] | None = Field(
+        None,
+        description="The engine's feature names for the recipe (`ref_images` for an edit model).",
+    )
+    sizeMultiple: int | None = Field(
+        None, description='Width and height step, when the recipe sets one.', ge=1
+    )
+    defaults: dict[str, Any] | None = Field(
+        None,
+        description="The recipe's generation defaults, as the engine spells them (`steps`, `cfg_scale`, ...).",
+    )
+    build: str | None = Field(
+        None,
+        description='The engine build the recipe was read from (`master-1206-baf0da0`).',
+    )
 
 
 class EligibilityCandidate(BaseModel):
@@ -5566,6 +5652,23 @@ class PreparedProvenance(BaseModel):
     )
 
 
+class EngineModelList(BaseModel):
+    """
+    One engine's `supportedModels`, as a caller sends it to the
+    library's search (`CatalogueSearchRequest.engines`): the console the
+    picked node's, as it sends that node's `accepts` to the judge, so the
+    library calls no agent.
+
+    """
+
+    engine: EngineKind
+    models: list[SupportedModel]
+    recipes: list[EngineRecipe] | None = Field(
+        None,
+        description="The engine's recipes (`EngineDescriptor.recipes`, row 67a-2),\nfor the library's companion plan\n(`POST /v1/catalogue/companions`). Absent: none known.\n",
+    )
+
+
 class EngineFit(BaseModel):
     """
     One engine's answer to *does it fit in this node's memory*, by that
@@ -7212,6 +7315,13 @@ class ModelRoutingInfo(BaseModel):
         None,
         description='Present on role:<name> entries only; absent on ordinary model entries.',
     )
+    adapter: str | None = Field(
+        None,
+        description='Row 61: the LoRA adapter this id applies to its base model\n(`<base_model>:<adapter>`). Absent on every other entry.\n',
+    )
+    base_model: str | None = Field(
+        None, description="Row 61, with `adapter`, the base model's id."
+    )
     drivers: list[str] | None = Field(
         None, description='Names of the inference-drivers currently serving this model.'
     )
@@ -7295,7 +7405,7 @@ class ModelRoutingInfo(BaseModel):
     )
     image_local: LocalImageOptions | None = Field(
         None,
-        description="For an `image` model on a local engine: what\n`x_eugene_plexus.image` takes and the loaded model's defaults\n(row 67a-3). Absent for a cloud model, which takes none of it.\nFrom the first local backend that lists it.\n",
+        description="For an `image` model on a local engine: what\n`x_eugene_plexus.image` takes and the loaded model's defaults\n(row 67a-3). Null for a cloud model, which takes none of it.\nFrom the first local backend that lists it.\n",
     )
     locality: ModelLocality | None = None
     video_durations: list[int] | None = Field(
@@ -7856,7 +7966,7 @@ class Model(BaseModel):
 
     id: str = Field(
         ...,
-        description="What the client puts in `ChatCompletionRequest.model`. For a\nlocal runtime this is its `modelAlias`, which defaults to\nthe model's own filename — so the name a user sees is the\nname of the file they downloaded. For a provider account\nit is `<driver name>/<the provider's id>`\n(`openrouter/anthropic/claude-opus-5.5`, `ollama/qwen3:8b`),\nso two accounts never collide and one model through two\nproviders stays two ids.\n\nAn assigned model role is listed as `role:<ModelRole>`, with\nits role and label in `x_eugene_plexus.role`. It resolves\nthrough the role's model slot.\n\nListed only when a door serves one of the model's surfaces\n(P1-4): an account's speech, image, video and transcription\nmodels appear as their doors are built, under the ids they\nalready have.\n",
+        description="What the client puts in `ChatCompletionRequest.model`. For a\nlocal runtime this is its `modelAlias`, which defaults to\nthe model's own filename — so the name a user sees is the\nname of the file they downloaded. For a provider account\nit is `<driver name>/<the provider's id>`\n(`openrouter/anthropic/claude-opus-5.5`, `ollama/qwen3:8b`),\nso two accounts never collide and one model through two\nproviders stays two ids.\n\nAn assigned model role is listed as `role:<ModelRole>`, with\nits role and label in `x_eugene_plexus.role`. It resolves\nthrough the role's model slot.\n\nA LoRA adapter a local runtime holds (row 61) is listed as\n`<alias>:<adapter>`, with `x_eugene_plexus.adapter` and\n`base_model`. A request for it routes only to runtimes that\nhold the adapter; a request for the alias reaches any replica\nand gets the base model. A request for an adapter no runtime\nholds is a 404 that names the runtimes of the base.\n\nListed only when a door serves one of the model's surfaces\n(P1-4): an account's speech, image, video and transcription\nmodels appear as their doors are built, under the ids they\nalready have.\n",
     )
     object: Literal['model']
     created: int | None = Field(
