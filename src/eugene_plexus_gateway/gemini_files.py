@@ -33,7 +33,7 @@ import hmac
 import json
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -381,7 +381,7 @@ def _addresses(request: Request) -> UploadAddresses:
     return addresses_of(request.app)
 
 
-def signed_address(scope: dict[str, Any]) -> bool:
+def signed_address(scope: Mapping[str, Any]) -> bool:
     """Whether a chunk's `upload_id` is an address this gateway signed. The body limit asks
     this before it reads a byte of a chunk, so a forged address costs the gateway nothing."""
     query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
