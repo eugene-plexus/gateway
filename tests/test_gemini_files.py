@@ -65,11 +65,26 @@ class GeminiStore(FakeStore):
                     "hasMore": len(mine) > limit,
                 },
             )
+        if request.method == "POST" and path.endswith("/parts"):
+            upload = self.uploads.get(parts[2])
+            if upload is not None and upload["owner"] == owner and upload["status"] != "pending":
+                return httpx.Response(
+                    400,
+                    json={
+                        "detail": {
+                            "title": "Upload not pending",
+                            "status": 400,
+                            "detail": f"Upload {parts[2]} is {upload['status']}.",
+                        }
+                    },
+                )
         if request.method == "POST" and path.endswith("/complete"):
             sent = json.loads(request.content or b"{}")
             upload = self.uploads.get(parts[2])
             if upload is None or upload["owner"] != owner:
                 return self._missing("upload", parts[2])
+            if sent.get("partIds") is None and upload["status"] == "completed":
+                return httpx.Response(200, json=self._upload(parts[2]))
             if sent.get("partIds") is None:
                 ids = [p for p, (u, _, _) in self.parts.items() if u == parts[2]]
                 if not ids:
@@ -289,10 +304,10 @@ def test_a_start_names_what_it_refuses(setup, gstore) -> None:
         assert multi.status_code == 400 and "multipart" in multi.json()["error"]["message"]
         empty = start({"x-goog-upload-header-content-length": "0"}, json={})
         assert empty.status_code == 400 and "1 byte" in empty.json()["error"]["message"]
+        signed = start(json={}).headers["x-goog-upload-url"]
         query = c.post(
-            "/upload/v1/files",
+            signed.removeprefix("http://testserver"),
             headers={"x-goog-upload-command": "query"},
-            params={"upload_id": "abc." + base64.urlsafe_b64encode(b"install").decode()},
         )
         assert query.status_code == 400 and "query" in query.json()["error"]["message"]
         nokey = c.post(
@@ -313,16 +328,22 @@ def test_a_chunk_past_the_limit_is_refused_in_gemini_words(setup, gstore, monkey
     from eugene_plexus_gateway import files_door
 
     app, *_ = setup
-    monkeypatch.setitem(files_door.BODY_LIMITS, "/upload/v1/files", 10)
     with TestClient(app) as c:
+        started = c.post(
+            "/upload/v1/files",
+            headers={**_key(setup), **START, "x-goog-upload-header-content-length": "3"},
+            json={"file": {}},
+        )
+        address = started.headers["x-goog-upload-url"].removeprefix("http://testserver")
+        monkeypatch.setitem(files_door.BODY_LIMITS, "/upload/v1/files", 10)
         refused = c.post(
-            "/upload/v1/files?upload_id=a.b",
+            address,
             headers={"x-goog-upload-command": "upload"},
             content=b"x" * 11,
         )
         assert refused.status_code == 413
         assert refused.json()["error"]["status"] == "INVALID_ARGUMENT"
-        assert "16 MiB" in refused.json()["error"]["message"]
+        assert "exceeds" in refused.json()["error"]["message"]
 
 
 def test_a_cache_patch_body_has_a_limit_too(setup, gstore, monkeypatch) -> None:
@@ -563,6 +584,10 @@ def test_a_cache_is_a_store_file_with_the_ttl_as_its_end(setup, gstore) -> None:
         ]
         assert c.get(f"/v1/files/{ident}", headers=key).status_code == 404
         assert c.delete(f"/v1beta/files/{ident}", headers=key).status_code == 404
+        # ...nor OpenAI's, by id, by content, or to delete (a Bearer, not the Gemini key).
+        assert c.get(f"/v1/files/{ident}", headers=bearer).status_code == 404
+        assert c.get(f"/v1/files/{ident}/content", headers=bearer).status_code == 404
+        assert c.delete(f"/v1/files/{ident}", headers=bearer).status_code == 404
         assert ident in gstore.files
         # And a plain file is no cache.
         assert (

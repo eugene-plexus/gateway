@@ -84,6 +84,10 @@ BODY_LIMITS: dict[str, int] = {
 }
 
 
+#: The resumable upload's address, for both API versions (row 78).
+_CHUNK_PATHS = ("/upload/v1beta/files", "/upload/v1/files")
+
+
 class DoorRefusal(Exception):
     """A refusal said in the asking door's own envelope."""
 
@@ -158,6 +162,26 @@ def _refused(exc: StoreRefusal, *, kind: str, ident: str | None = None) -> DoorR
             code="store_unavailable",
         )
     return DoorRefusal(exc.status, exc.detail)
+
+
+def check_media(media: Any, where: str) -> None:
+    """The media type a Gemini cached content is kept under is the gateway's alone: a client
+    that could name it could plant a "cache" of its own bytes (row 78)."""
+    if gemini.is_cache_media(media):
+        raise DoorRefusal(
+            400, f"{where}: that media type is reserved; send the file's own.", param=where
+        )
+
+
+def _no_such_file(ident: str) -> DoorRefusal:
+    return DoorRefusal(404, f"No such File object: {ident}", param="id")
+
+
+def _not_a_cache(kept: Any, ident: str) -> None:
+    """A Gemini cached content is a store file, and no file of OpenAI's or Anthropic's
+    (row 78): it is "no such file" to every verb here."""
+    if gemini.is_cache(kept):
+        raise _no_such_file(ident)
 
 
 # --------------------------------------------------------------------------- #
@@ -384,6 +408,7 @@ async def _form_file(request: Request, field: str) -> tuple[bytes, str, str | No
 async def create_file(request: Request) -> Response:
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         data, name, media, form = await _form_file(request, "file")
+        check_media(media, "file")
         purpose = _purpose(form.get("purpose"), anthropic=anthropic)
         try:
             kept = await _store(request).call(
@@ -418,6 +443,40 @@ def _int_param(request: Request, name: str, low: int, high: int) -> int | None:
     return number
 
 
+async def _list_without_caches(
+    request: Request, owner: str, params: dict[str, Any]
+) -> tuple[list[dict[str, Any]], bool]:
+    """One page of the owner's files, a Gemini cached content stepped over (row 78). The store
+    lists every kind, so a page taken as it comes could be empty, or short, while it says more
+    follow: the store is asked again, past the caches, until the page is full or ends."""
+    want = int(params["limit"])
+    before = params.get("before")
+    step = {**params, "limit": min(max(want, 100), 10000)}
+    found: list[dict[str, Any]] = []
+    more = False
+    while True:
+        try:
+            listing = await _store(request).call("GET", "/v1/files", owner, params=step)
+        except StoreRefusal as exc:
+            cursor = step.get("after") or step.get("before")
+            raise _refused(exc, kind="file", ident=str(cursor)) from exc
+        data = list(listing["data"])
+        kept = [k for k in data if not gemini.is_cache(k)]
+        found = [*kept, *found] if before else [*found, *kept]
+        more = bool(listing["hasMore"])
+        if len(found) >= want or not more or not data:
+            break
+        if before:
+            step = {**step, "before": data[0]["id"], "after": None}
+        else:
+            step = {**step, "after": data[-1]["id"], "before": None}
+    if len(found) > want:
+        # The ones nearest the cursor stay; the rest are what "more" stands for.
+        found = found[-want:] if before else found[:want]
+        more = True
+    return found, more
+
+
 @router.get("/v1/files")
 async def list_files(request: Request) -> Response:
     if gemini.has_key(request.scope):
@@ -446,19 +505,14 @@ async def list_files(request: Request) -> Response:
                 "order": order,
                 "after": query.get("after"),
             }
-        try:
-            listing = await _store(request).call("GET", "/v1/files", owner, params=params)
-        except StoreRefusal as exc:
-            cursor = params.get("after") or params.get("before")
-            raise _refused(exc, kind="file", ident=str(cursor)) from exc
         render = anthropic_file if anthropic else openai_file
-        # A Gemini cached content is a store file too, and is no one's upload (row 78).
-        data = [render(kept) for kept in listing["data"] if not gemini.is_cache(kept)]
+        shown, more = await _list_without_caches(request, owner, params)
+        data = [render(kept) for kept in shown]
         page: dict[str, Any] = {
             "data": data,
             "first_id": data[0]["id"] if data else None,
             "last_id": data[-1]["id"] if data else None,
-            "has_more": bool(listing["hasMore"]),
+            "has_more": more,
         }
         return page if anthropic else {"object": "list", **page}
 
@@ -477,6 +531,7 @@ async def retrieve_file(request: Request, file_id: str) -> Response:
             kept = await _store(request).call("GET", f"/v1/files/{_safe(file_id)}", owner)
         except StoreRefusal as exc:
             raise _refused(exc, kind="file", ident=file_id) from exc
+        _not_a_cache(kept, file_id)
         return anthropic_file(kept) if anthropic else openai_file(kept)
 
     return await _serve(request, handler)
@@ -491,6 +546,10 @@ async def delete_file(request: Request, file_id: str) -> Response:
 
     async def handler(request: Request, anthropic: bool, owner: str) -> Any:
         try:
+            # A Gemini cache is a store file this door must not remove: look before deleting.
+            _not_a_cache(
+                await _store(request).call("GET", f"/v1/files/{_safe(file_id)}", owner), file_id
+            )
             gone = await _store(request).call("DELETE", f"/v1/files/{_safe(file_id)}", owner)
         except StoreRefusal as exc:
             raise _refused(exc, kind="file", ident=file_id) from exc
@@ -510,6 +569,9 @@ async def file_content(request: Request, file_id: str) -> Response:
             )
         except StoreRefusal as exc:
             raise _refused(exc, kind="file", ident=file_id) from exc
+        if gemini.is_cache_media(upstream.headers.get("content-type")):
+            await upstream.aclose()
+            raise _no_such_file(file_id)
 
         async def body() -> Any:
             try:
@@ -555,6 +617,7 @@ async def create_upload(request: Request) -> Response:
         media = body.get("mime_type")
         if not isinstance(media, str) or not media:
             raise DoorRefusal(400, "mime_type: required.", param="mime_type")
+        check_media(media, "mime_type")
         expires = body.get("expires_after")
         seconds = None
         if expires is not None:
@@ -676,6 +739,18 @@ class FilesBodyLimit:
         if limit is None:
             await self.app(scope, receive, send)
             return
+        if path in _CHUNK_PATHS and "upload_id=" in scope.get("query_string", b"").decode(
+            "latin-1"
+        ):
+            # A chunk carries no key: its address is its credential. An address this gateway
+            # did not sign is "not found" before a byte of the body is read.
+            from . import gemini_files
+
+            if not gemini_files.signed_address(scope):
+                await gemini.error_response(404, "The upload was not found; start it again.")(
+                    scope, receive, send
+                )
+                return
         for key, value in scope.get("headers", []):
             if key == b"content-length" and value.isdigit() and int(value) > limit:
                 await self._refuse(scope, receive, send, limit)
@@ -703,20 +778,32 @@ class FilesBodyLimit:
         await self.app(scope, replay, send)
 
     async def _refuse(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
+        # A file-sized limit has advice (chunks, parts); a JSON one is only its own number.
+        carries_file = limit >= MAX_FILE_BYTES
         if gemini.is_gemini_path(scope["path"]):
-            await gemini.error_response(
-                413,
+            words = (
                 "body: exceeds the 16 MiB limit of one request; send a larger file in chunks of "
-                "at most 16 MiB.",
-            )(scope, receive, send)
+                "at most 16 MiB."
+                if carries_file
+                else f"body: exceeds the {_megabytes(limit)} limit of this request."
+            )
+            await gemini.error_response(413, words)(scope, receive, send)
             return
         refusal = DoorRefusal(
             413,
             "body: exceeds the 16 MiB request limit; send a larger file through /v1/uploads "
-            "in parts.",
+            "in parts."
+            if carries_file
+            else f"body: exceeds the {_megabytes(limit)} limit of this request.",
             param="body",
         )
         await error_response(is_anthropic(scope), refusal)(scope, receive, send)
+
+
+def _megabytes(limit: int) -> str:
+    if limit >= 1024 * 1024:
+        return f"{limit // (1024 * 1024)} MiB"
+    return f"{limit // 1024} KiB" if limit >= 1024 else f"{limit} bytes"
 
 
 # --------------------------------------------------------------------------- #

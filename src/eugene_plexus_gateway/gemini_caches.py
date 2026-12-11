@@ -250,6 +250,9 @@ async def update_cached_content(request: Request, cache_id: str) -> Response:
         except StoreRefusal as exc:
             if exc.status == 404:
                 raise DoorRefusal(404, f"cachedContents/{kept['id']} was not found.") from exc
+            if exc.status == 405:
+                # A store from before row 78 has no PATCH on a file.
+                raise DoorRefusal(503, gemini_files.OLDER_STORE, code="store_unavailable") from exc
             raise files_door._refused(exc, kind="file", ident=kept["id"]) from exc
         return cache_resource({**kept, **changed})
 
@@ -306,6 +309,17 @@ async def apply(
             raise DoorRefusal(
                 502, f"cachedContents/{kept['id']}: the store's bytes are not the cache's JSON."
             ) from exc
+        # The store's bytes are the gateway's own, but not trusted for it: a cache is an
+        # object that parses as the request that made it, or the request is refused.
+        try:
+            _parse(GeminiCreateCachedContentRequest, cached)
+        except DoorRefusal as exc:
+            raise bad(
+                f"cachedContent: {kept['id']} is not a readable cache ({exc.message})"
+            ) from exc
+        asked = raw.get("contents")
+        if asked is not None and not isinstance(asked, list):
+            raise bad("contents: must be a list.")
         made_for = str(cached.get("model") or "")
         if gemini.resolve(made_for, table, store) != target:
             raise bad(
@@ -321,9 +335,26 @@ async def apply(
                     f"{key}: the request sets it and so does cachedContent; set it in one place."
                 )
             out[key] = cached[key]
-        out["contents"] = [*(cached.get("contents") or []), *(raw.get("contents") or [])]
+        before = list(cached.get("contents") or [])
+        out["contents"] = [*before, *(asked or [])]
+        # What the request's own contents are called in a refusal: not offset by the cache's.
+        request.state.cache_offset = len(before)
         return out
     except DoorRefusal as refusal:
         return gemini_files.refusal_response(refusal)
     except StoreUnavailable as exc:
         return gemini_files.refusal_response(files_door._unavailable(exc))
+
+
+def reindex(request: Request, message: str) -> str:
+    """A refusal that names `contents[n]` of the merged request, said for the request as its
+    caller wrote it: the cache's contents come first, and are not the caller's to count."""
+    offset = getattr(request.state, "cache_offset", 0)
+    if not offset:
+        return message
+
+    def own(found: re.Match[str]) -> str:
+        n = int(found.group(1))
+        return f"contents[{n - offset}]" if n >= offset else f"cachedContent.contents[{n}]"
+
+    return re.sub(r"contents\[(\d+)\]", own, message)

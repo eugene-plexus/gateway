@@ -223,5 +223,8 @@ def test_a_model_id_with_slashes_is_found_and_an_unknown_one_is_a_404(
 def test_a_path_template_takes_the_rest_of_the_path() -> None:
     doors = {"/v1/models/{model:path}", "/v1/videos/{video_id}"}
     assert matches("/v1/models/a", doors) and matches("/v1/models/a/b/c", doors)
-    assert not matches("/v1/models/", doors) and not matches("/v1/models/a//b", doors)
+    # As the router reads it (`{model:path}` is `.*`): a trailing or a doubled slash is still
+    # this door, so no limit or admission list that names it is skipped (row 78 review).
+    assert matches("/v1/models/", doors) and matches("/v1/models/a//b", doors)
+    assert matches("/v1/models/a/", doors) and not matches("/v1/models", doors)
     assert matches("/v1/videos/x", doors) and not matches("/v1/videos/x/y", doors)

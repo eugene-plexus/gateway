@@ -64,6 +64,12 @@ def is_cache(kept: Any) -> bool:
     return isinstance(kept, dict) and kept.get("mimeType") == CACHE_MIME
 
 
+def is_cache_media(media: Any) -> bool:
+    """Whether a media type a client or a store header gives is the cache's, however it is
+    spelled: case, and parameters after a `;`, do not make it another type."""
+    return isinstance(media, str) and media.split(";", 1)[0].strip().lower() == CACHE_MIME.lower()
+
+
 def is_gemini_path(path: str) -> bool:
     """A request for Gemini's Files or cachedContents doors, by path alone."""
     return path.startswith(FILE_PREFIXES)
@@ -106,7 +112,8 @@ class _QueryKeyFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         rendered = record.getMessage()
-        record.msg = re.sub(r"([?&])key=[^&\s\"']*&?", r"\1", rendered, flags=re.I)
+        # `key` is a credential; so is `upload_id`, the address of a resumable upload (row 78).
+        record.msg = re.sub(r"([?&])(?:key|upload_id)=[^&\s\"']*&?", r"\1", rendered, flags=re.I)
         record.msg = re.sub(r"\?(?=[\s\"']|$)", "", record.msg)
         record.args = ()
         return True

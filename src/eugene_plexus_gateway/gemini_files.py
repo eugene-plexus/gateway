@@ -28,16 +28,22 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import re
+import secrets
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from . import files_door, gemini, images
+from ._private_files import write_private_text
 from .files_door import MAX_FILE_BYTES, DoorRefusal
 from .store_client import StoreRefusal, StoreUnavailable
 
@@ -51,6 +57,13 @@ PAGE_DEFAULT, PAGE_MAX = 10, 100
 _FILE_REFERENCE = re.compile(r"(?:^|/)files/([A-Za-z0-9_-]{1,64})(?:[:?#/].*)?$")
 
 Handler = Callable[[Request, str], Awaitable[Any]]
+
+#: What the store is told when it answers as one from before row 78 (it cannot patch a file's
+#: end, nor complete an upload that names no part).
+OLDER_STORE = (
+    "Eugene's store is older than this gateway and cannot do this; update the store. "
+    "Chat keeps working; files wait for it."
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -291,21 +304,98 @@ async def delete_file_beta(request: Request, file_id: str) -> Response:
 # --------------------------------------------------------------------------- #
 
 
-def _session_token(store_id: str, who: str) -> str:
-    return f"{store_id}.{base64.urlsafe_b64encode(who.encode()).decode().rstrip('=')}"
+_UPLOAD_ID = re.compile(r"^upload_[0-9a-f]{24}$")
+#: The owners the store accepts (store `keeper.OWNER`); anything else is no owner of ours.
+_OWNER = re.compile(r"^(install|(person|key|component):[A-Za-z0-9._@:-]{1,200})$")
+_BASE64URL = re.compile(r"^[A-Za-z0-9_-]{1,400}$")
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class UploadAddresses:
+    """The address of a Gemini upload, signed by this gateway.
+
+    A chunk carries no key, so its address is its credential, and it names an owner. An owner
+    the *client* wrote would be an owner the gateway never verified (the rule of
+    `store_client`: an owner comes only from what the gateway verified). So the pair `<store
+    upload id>.<owner>` is signed with HMAC-SHA256 under a secret this gateway makes once and
+    keeps in a private file beside its config; the address goes back to the gateway that
+    issued it. A restart keeps it; a reinstall makes a new one, and an upload begun before is
+    then "not found", which is true: it lives an hour.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._key: bytes | None = None
+
+    def _secret(self) -> bytes:
+        if self._key is None:
+            if not self._path.exists():
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                write_private_text(self._path, secrets.token_hex(32) + chr(10), encoding="ascii")
+            self._key = bytes.fromhex(self._path.read_text(encoding="ascii").strip())
+        return self._key
+
+    def _mac(self, signed: str) -> str:
+        return _b64(hmac.new(self._secret(), signed.encode("ascii"), hashlib.sha256).digest())
+
+    def issue(self, store_id: str, who: str) -> str:
+        packed = f"{store_id}.{_b64(who.encode('utf-8'))}"
+        return f"{packed}.{self._mac(packed)}"
+
+    def read(self, token: str) -> tuple[str, str] | None:
+        """The store upload and its owner, or None for any address this gateway did not sign.
+        Nothing here asks the store, and nothing past the shape checks reads the request."""
+        if not isinstance(token, str) or len(token) > 400 or not token.isascii():
+            return None
+        pieces = token.split(".")
+        if len(pieces) != 3:
+            return None
+        store_id, packed, given = pieces
+        if not _UPLOAD_ID.match(store_id) or not _BASE64URL.match(packed):
+            return None
+        if not _BASE64URL.match(given):
+            return None
+        if not hmac.compare_digest(given, self._mac(f"{store_id}.{packed}")):
+            return None
+        try:
+            who = base64.urlsafe_b64decode(packed + "=" * (-len(packed) % 4)).decode("ascii")
+        except (ValueError, UnicodeError, binascii.Error):
+            return None
+        return (store_id, who) if _OWNER.match(who) else None
+
+
+def addresses_of(app: Any) -> UploadAddresses:
+    addresses = getattr(app.state, "gemini_upload_addresses", None)
+    if addresses is None:
+        settings = getattr(app.state, "settings", None)
+        folder = settings.config_file.resolve().parent if settings is not None else Path(".")
+        addresses = UploadAddresses(folder / "gemini-upload-addresses.key")
+        app.state.gemini_upload_addresses = addresses
+    return addresses
+
+
+def _addresses(request: Request) -> UploadAddresses:
+    return addresses_of(request.app)
+
+
+def signed_address(scope: dict[str, Any]) -> bool:
+    """Whether a chunk's `upload_id` is an address this gateway signed. The body limit asks
+    this before it reads a byte of a chunk, so a forged address costs the gateway nothing."""
+    query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+    token = (query.get("upload_id") or [""])[0]
+    return addresses_of(scope["app"]).read(token) is not None
 
 
 def _session(request: Request) -> tuple[str, str]:
-    """The store upload and the owner it was opened for, from the session address."""
-    token = request.query_params.get("upload_id", "")
-    store_id, _, packed = token.partition(".")
-    try:
-        who = base64.urlsafe_b64decode(packed + "=" * (-len(packed) % 4)).decode("utf-8")
-    except (ValueError, UnicodeError, binascii.Error):
-        who = ""
-    if not store_id or not who or len(who) > 200 or len(token) > 400:
+    """The store upload and the owner it was opened for, from a session address this gateway
+    signed; a 404, before anything else is done, for any other."""
+    found = _addresses(request).read(request.query_params.get("upload_id", ""))
+    if found is None:
         raise DoorRefusal(404, "The upload was not found; start it again.")
-    return store_id, who
+    return found
 
 
 def _commands(request: Request) -> list[str]:
@@ -361,6 +451,7 @@ async def _start(request: Request, who: str) -> Response:
     media = headers.get("x-goog-upload-header-content-type") or _pick(meta, "mimeType", "mime_type")
     if not isinstance(media, str) or not media.strip():
         media = "application/octet-stream"
+    files_door.check_media(media, "mimeType")
     try:
         upload = await files_door._store(request).call(
             "POST",
@@ -377,7 +468,8 @@ async def _start(request: Request, who: str) -> Response:
     except StoreRefusal as exc:
         raise files_door._refused(exc, kind="upload") from exc
     where = f"{origin_of(request)}/upload/{version_of(request.url.path)}/files"
-    url = f"{where}?upload_id={_session_token(upload['id'], who)}&upload_protocol=resumable"
+    address = _addresses(request).issue(upload["id"], who)
+    url = f"{where}?upload_id={address}&upload_protocol=resumable"
     return JSONResponse(
         {},
         headers={
@@ -415,7 +507,12 @@ async def _chunk(request: Request) -> Response:
                 "POST", f"/v1/uploads/{files_door._safe(store_id)}/parts", who, content=data
             )
         except StoreRefusal as exc:
-            raise files_door._refused(exc, kind="upload", ident=store_id) from exc
+            # A finalize the SDK sends again, because the answer to the first was lost: the
+            # upload is no longer pending, and `complete` below says what became of it.
+            if not (
+                "finalize" in commands and exc.status == 400 and exc.title == "Upload not pending"
+            ):
+                raise files_door._refused(exc, kind="upload", ident=store_id) from exc
     if "finalize" not in commands:
         return JSONResponse({}, headers={"x-goog-upload-status": "active"})
     try:
@@ -423,6 +520,9 @@ async def _chunk(request: Request) -> Response:
             "POST", f"/v1/uploads/{files_door._safe(store_id)}/complete", who, json={}
         )
     except StoreRefusal as exc:
+        if exc.status == 400 and exc.title == "Bad parts":
+            # What a store from before row 78 says to a completion that names no part.
+            raise DoorRefusal(503, OLDER_STORE, code="store_unavailable") from exc
         raise files_door._refused(exc, kind="upload", ident=store_id) from exc
     if not done.get("file"):
         raise DoorRefusal(502, "The store completed the upload without a file.")

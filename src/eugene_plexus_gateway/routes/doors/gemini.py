@@ -194,13 +194,14 @@ async def create_gemini_content(request: Request, model: str) -> Any:
                     400, "contents: conflicts with generateContentRequest.contents."
                 )
             raw = nested
-    # Row 78: the cache a request names, then the files it names, from the caller's own.
-    cached = await gemini_caches.apply(
-        request, raw, target, table=_routing(request), store=_store(request)
+    # Row 78: the files the request names, from the caller's own, as the caller numbered its
+    # contents; then the cache it names, whose contents come first.
+    resolved = await gemini_files.resolve_file_data(request, raw)
+    if isinstance(resolved, Response):
+        return resolved
+    raw = await gemini_caches.apply(
+        request, resolved, target, table=_routing(request), store=_store(request)
     )
-    if isinstance(cached, Response):
-        return cached
-    raw = await gemini_files.resolve_file_data(request, cached)
     if isinstance(raw, Response):
         return raw
     try:
@@ -208,7 +209,7 @@ async def create_gemini_content(request: Request, model: str) -> Any:
             raw, target, stream=stream, max_images=max_images(_store(request))
         )
     except gemini.Refusal as exc:
-        return gemini.error_response(400, exc.message)
+        return gemini.error_response(400, gemini_caches.reindex(request, exc.message))
     if method == "countTokens":
         counted = await _counted(request, body)
         if counted.failure:
