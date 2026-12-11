@@ -31,9 +31,7 @@ import binascii
 import hashlib
 import hmac
 import json
-import logging
 import re
-import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,11 +42,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from . import files_door, gemini, images
-from ._private_files import write_private_text
+from ._private_files import signing_key
 from .files_door import MAX_FILE_BYTES, DoorRefusal
 from .store_client import StoreRefusal, StoreUnavailable
-
-log = logging.getLogger(__name__)
 
 FILE_GONE = "The uploaded file is gone (deleted or past its end); upload it again."
 
@@ -335,31 +331,9 @@ class UploadAddresses:
         self._path = path
         self._key: bytes | None = None
 
-    def _stored(self) -> bytes | None:
-        """The key in the file: exactly 32 bytes, written as 64 hex digits; else None."""
-        try:
-            text = self._path.read_bytes().decode("ascii").strip()
-            key = bytes.fromhex(text)
-        except (OSError, ValueError):
-            return None
-        return key if len(key) == 32 and len(text) == 64 else None
-
     def _secret(self) -> bytes:
         if self._key is None:
-            key = self._stored()
-            if key is None:
-                if self._path.exists():
-                    log.warning(
-                        "%s did not hold a 32-byte key; made a new one. Uploads begun before "
-                        "must be started again.",
-                        self._path.name,
-                    )
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                write_private_text(self._path, secrets.token_hex(32) + chr(10), encoding="ascii")
-                key = self._stored()
-                if key is None:
-                    raise OSError(f"{self._path.name} could not be written as a key")
-            self._key = key
+            self._key = signing_key(self._path, lost="Uploads begun before must be started again.")
         return self._key
 
     def _mac(self, signed: str) -> str:

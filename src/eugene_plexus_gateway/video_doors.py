@@ -26,7 +26,6 @@ import binascii
 import hashlib
 import hmac
 import json
-import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +35,7 @@ from pydantic import ValidationError
 
 from ._generated.driver_models import VideoCapabilities, VideoJob, VideoRequest
 from ._generated.models import VideoCreateRequest
-from ._private_files import write_private_text
+from ._private_files import signing_key
 from .chat_contract import Refusal, TooLarge, _field_name, _most_specific
 from .image_doors import MAX_UPLOAD_BYTES, Upload, _data_url, _upload
 
@@ -196,12 +195,11 @@ class Handles:
 
     def _secret(self) -> bytes:
         if self._key is None:
-            if self._path.exists():
-                self._key = bytes.fromhex(self._path.read_text(encoding="ascii").strip())
-            else:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                write_private_text(self._path, secrets.token_hex(32) + "\n", encoding="ascii")
-                self._key = bytes.fromhex(self._path.read_text(encoding="ascii").strip())
+            # Exactly 32 bytes, or a new key (gateway#22): an empty or short key
+            # would let anybody sign a handle, and a handle names its owner.
+            self._key = signing_key(
+                self._path, lost="Video jobs made before must be started again."
+            )
         return self._key
 
     def issue(self, payload: dict[str, Any]) -> str:

@@ -39,11 +39,18 @@ share schemas, not code (see CLAUDE.md, "no shared `core` library").
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import secrets
 import uuid
 from pathlib import Path
 
-__all__ = ["PRIVATE_MODE", "write_private_text"]
+__all__ = ["KEY_BYTES", "PRIVATE_MODE", "signing_key", "write_private_text"]
+
+log = logging.getLogger(__name__)
+
+KEY_BYTES = 32
+"""A signing key's length: 32 bytes, written as 64 hex digits."""
 
 PRIVATE_MODE = 0o600
 """Owner read and write, nobody else anything."""
@@ -73,3 +80,36 @@ def write_private_text(path: Path, text: str, *, encoding: str = "utf-8") -> Non
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
+
+
+def _stored_key(path: Path) -> bytes | None:
+    """The key in `path`: exactly `KEY_BYTES` bytes, written as hex digits; else None."""
+    try:
+        text = path.read_bytes().decode("ascii").strip()
+        key = bytes.fromhex(text)
+    except (OSError, ValueError):
+        return None
+    return key if len(key) == KEY_BYTES and len(text) == 2 * KEY_BYTES else None
+
+
+def signing_key(path: Path, *, lost: str) -> bytes:
+    """The HMAC key a private file beside the config holds, made on first use.
+
+    A file that does not hold exactly 32 bytes as 64 hex digits (empty,
+    short, long, not hex, not text) is not a key: an empty key would let
+    anybody sign (gateway#22). Such a file is replaced with a new key, and
+    one warning names the file and says what `lost` (what was signed under
+    the old key must be started again). Raises `OSError` when the new key
+    cannot be written.
+    """
+    key = _stored_key(path)
+    if key is not None:
+        return key
+    if path.exists():
+        log.warning("%s did not hold a 32-byte key; made a new one. %s", path.name, lost)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_private_text(path, secrets.token_hex(KEY_BYTES) + "\n", encoding="ascii")
+    key = _stored_key(path)
+    if key is None:
+        raise OSError(f"{path.name} could not be written as a key")
+    return key

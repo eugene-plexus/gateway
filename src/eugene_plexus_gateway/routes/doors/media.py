@@ -856,11 +856,13 @@ def _owner() -> str:
 
 def _no_such_video(video_id: str) -> JSONResponse:
     """One answer for a forged handle, another install's, and another key's:
-    telling them apart would tell a caller which jobs exist."""
+    telling them apart would tell a caller which jobs exist. A handle signed
+    under a key the gateway replaced (gateway#22) reads the same, so the
+    answer says how to go on."""
     shown = video_id if len(video_id) <= 64 else video_id[:61] + "..."
     return _error(
         code=404,
-        message=f"No video job {shown!r} for this key.",
+        message=f"No video job {shown!r} for this key. Start the job again.",
         error_type="invalid_request_error",
         param="video_id",
     )
