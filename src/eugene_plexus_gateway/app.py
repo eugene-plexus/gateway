@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
 
-from . import __version__, credential_first, fair_queue, telemetry
+from . import __version__, credential_first, fair_queue, mcp_door, telemetry
 from ._http import client_for
 from .auth_state import AuthState, load_auth_state
 from .client_keys import ClientKeyGuard
@@ -273,8 +273,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Row 11: a stop signal refuses the line's waiters at once (`__main__`).
     app.state.loop = asyncio.get_running_loop()
+    # Row 79: `/mcp`'s session manager, for the gateway's lifetime.
+    door = mcp_door.McpDoor()
+    app.state.mcp = door
     try:
-        yield
+        async with door.running():
+            yield
     finally:
         if reporter is not None:
             await reporter.aclose()
@@ -459,6 +463,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/v1/images/edits": 36 * 1024 * 1024,
             # P5: a first frame of up to 25 MiB, as a file or a data: URL.
             "/v1/videos": 36 * 1024 * 1024,
+            # Row 79: a JSON-RPC message, a prompt and its files as text.
+            mcp_door.PATH: mcp_door.BODY_BYTES,
         },
     )
     app.add_middleware(GeminiBodyLimit)

@@ -71,6 +71,8 @@ def front_door_body_routes(app: FastAPI) -> list[tuple[str, str, APIRoute]]:
         "/v1beta/models/{model:path}:generateContent",
         "/v1beta/cachedContents",
         "/upload/v1beta/files",
+        # Row 79.
+        "/mcp",
     } <= {path for _, path, _ in found}
     return found
 

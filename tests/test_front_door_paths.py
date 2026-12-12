@@ -140,7 +140,13 @@ def test_every_door_that_authorizes_in_its_own_body_is_bounded(settings: Setting
 #: Takes client keys and is not answered cross-origin. Nobody has decided
 #: whether a browser should call the decision door (B2 left it out, without
 #: a word either way); recorded here rather than widened by this test.
-NOT_CROSS_ORIGIN = {"/v1/systemone"}
+NOT_CROSS_ORIGIN = {
+    "/v1/systemone",
+    # Row 79: MCP clients are command-line and desktop agents, not web pages. A page
+    # elsewhere is refused the preflight, as the protocol's Origin rule asks; whether a
+    # browser-based MCP client should reach it is left for a call, not widened here.
+    "/mcp",
+}
 
 
 def test_every_route_taking_a_client_key_answers_a_browser(settings: Settings) -> None:

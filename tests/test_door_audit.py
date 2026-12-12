@@ -94,6 +94,8 @@ EXPECTED_API_DOORS: dict[str, set[str]] = {
     "/v1/videos": {"GET", "POST"},
     "/v1/videos/{video_id}": {"GET"},
     "/v1/videos/{video_id}/content": {"GET"},
+    # Row 79: Eugene's own MCP server; GET and DELETE answer 405 after the credential.
+    "/mcp": {"POST", "GET", "DELETE"},
 }
 
 

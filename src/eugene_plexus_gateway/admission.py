@@ -1443,6 +1443,9 @@ CLIENT_ADMISSION_PATHS = gemini.PATHS | frozenset(
         "/v1/models/{model:path}",
         "/v1/moderations",
         "/v1/completions",
+        # Row 79: Eugene's own MCP server. Its tools call the doors above in this
+        # process, which admit them; this row gives `/mcp` its client context.
+        "/mcp",
     }
 )
 

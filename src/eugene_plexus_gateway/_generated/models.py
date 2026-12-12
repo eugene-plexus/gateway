@@ -5350,6 +5350,168 @@ class AnthropicFileDeleted(BaseModel):
     type: Literal['file_deleted']
 
 
+class McpToolName(StrEnum):
+    list_models = 'list_models'
+    model_status = 'model_status'
+    ask_model = 'ask_model'
+    embed = 'embed'
+
+
+class McpModelState(StrEnum):
+    """
+    `ready`: a request is served now. `asleep`: stopped, and a request
+    starts it (it waits for the load). `loading`: starting, or
+    restarting on a new build. `unavailable`: nothing serves it now
+    (`model_status` says why when the engine said).
+
+    """
+
+    ready = 'ready'
+    asleep = 'asleep'
+    loading = 'loading'
+    unavailable = 'unavailable'
+
+
+class McpModel(BaseModel):
+    """
+    One model a key may use, as `list_models` gives it.
+    """
+
+    id: str = Field(
+        ...,
+        description='What to pass as `model` to `ask_model` or `embed`, as `GET /v1/models` spells it.',
+    )
+    state: McpModelState
+    contextLength: int | None = Field(
+        None,
+        description='The smallest context of its backends, in tokens. Null when no backend says.',
+    )
+    serves: list[str] = Field(
+        ...,
+        description='What it can be asked for, as `x_eugene_plexus.surfaces` on\n`GET /v1/models` names it: `chat` for `ask_model`, `embeddings`\nfor `embed`, and the others (`image`, `speech`, ...).\n',
+    )
+    local: bool = Field(
+        ...,
+        description='True only when every backend of the model confirms inference on a\nmachine of this install, so what is sent to it stays there.\n',
+    )
+
+
+class McpModelList(BaseModel):
+    models: list[McpModel]
+
+
+class McpModelStatusArguments(BaseModel):
+    model: str = Field(..., max_length=512, min_length=1)
+
+
+class McpMachine(BaseModel):
+    """
+    One machine that serves the model, by the label the console shows.
+    """
+
+    machine: str = Field(
+        ..., description="The machine's label, else its name. Never an address."
+    )
+    state: str = Field(
+        ...,
+        description="The engine's state as its agent reports it (`ready`, `stopped`,\n`starting`, `loading`, `draining`, `failed`, ...), or `ready` for\na provider account, which has no engine of ours.\n",
+    )
+    loaded: bool = Field(
+        ..., description='Whether the model is in memory there and answers now.'
+    )
+
+
+class McpModelStatus(BaseModel):
+    id: str
+    state: McpModelState
+    contextLength: int | None = None
+    serves: list[str]
+    local: bool
+    machines: list[McpMachine]
+    lastFailure: str | None = Field(
+        None,
+        description="The engine's own words for its latest failure (a spawn error, an\nexit, a readiness check that never passed), with addresses and\nfolders cut out. Null when none is recorded.\n",
+    )
+
+
+class McpFile(BaseModel):
+    name: str = Field(..., max_length=256, min_length=1)
+    text: str
+
+
+class McpAskModelArguments(BaseModel):
+    model: str = Field(..., max_length=512, min_length=1)
+    prompt: str = Field(..., min_length=1)
+    system: str | None = Field(None, description='System text, sent before the prompt.')
+    files: list[McpFile] | None = Field(
+        None,
+        description='Files as text, sent with the prompt, each under its name.',
+        max_length=20,
+    )
+    max_tokens: int | None = Field(None, ge=1)
+    temperature: float | None = Field(None, ge=0.0, le=2.0)
+
+
+class McpUsage(BaseModel):
+    promptTokens: int | None = None
+    completionTokens: int | None = None
+
+
+class McpAskModelResult(BaseModel):
+    model: str = Field(
+        ...,
+        description='The model that answered (a role or an alias names the one it reached).',
+    )
+    text: str
+    finishReason: str | None = Field(
+        None, description="The chat door's `finish_reason`, such as `stop` or `length`."
+    )
+    usage: McpUsage | None = None
+
+
+class McpEmbedInput1(RootModel[str]):
+    root: str = Field(..., description='One text, or up to 256 texts.', min_length=1)
+
+
+class McpEmbedInput2Item(RootModel[str]):
+    root: str = Field(..., min_length=1)
+
+
+class McpEmbedInput2(RootModel[list[McpEmbedInput2Item]]):
+    root: list[McpEmbedInput2Item] = Field(
+        ..., description='One text, or up to 256 texts.', max_length=256, min_length=1
+    )
+
+
+class McpEmbedResult(BaseModel):
+    model: str
+    dimensions: int
+    embeddings: list[list[float]] = Field(
+        ..., description='One vector for each input, in the order given.'
+    )
+    usage: McpUsage | None = None
+
+
+class McpToolError(BaseModel):
+    """
+    Why a tool did not run, as the door that serves it answered: the
+    same status and words a client of `POST /v1/chat/completions` or
+    `POST /v1/embeddings` gets for the same request.
+
+    """
+
+    status: int
+    type: str | None = Field(None, description="The door's `error.type`.")
+    code: str | None = Field(
+        None,
+        description="The door's `error.code`, such as `rate_limited` or `insufficient_quota`.",
+    )
+    message: str
+    retryAfterSeconds: int | None = Field(
+        None, description="The door's `Retry-After`, when it gave one."
+    )
+
+
 class GatewayInfo(BaseModel):
     """
     The gateway's observed Library state and use of saved model settings.
@@ -7068,6 +7230,35 @@ class MetricRequestPage(BaseModel):
     nextCursor: str | None = Field(None, description='Absent or null on the last page.')
 
 
+class McpToolCallResult(BaseModel):
+    """
+    The `result` of a `tools/call`. `structuredContent` is the tool's
+    result, or an `McpToolError` when `isError` is true; `content` holds
+    the same as text for a client that reads only text.
+
+    """
+
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    isError: bool | None = None
+    structuredContent: (
+        McpModelList
+        | McpModelStatus
+        | McpAskModelResult
+        | McpEmbedResult
+        | McpToolError
+        | None
+    ) = None
+
+
+class McpEmbedArguments(BaseModel):
+    model: str = Field(..., max_length=512, min_length=1)
+    input: McpEmbedInput1 | McpEmbedInput2 = Field(
+        ..., description='One text, or up to 256 texts.'
+    )
+
+
 class GeminiContent(BaseModel):
     role: Role | None = Field(
         None, description='Omitted for systemInstruction; otherwise defaults to user.'
@@ -7984,6 +8175,24 @@ class ClientAdmissionRequest(BaseModel):
     )
 
 
+class McpToolCallParams(BaseModel):
+    """
+    The `params` of a `tools/call`; other methods carry the protocol's own.
+    """
+
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    name: McpToolName | None = None
+    arguments: (
+        McpModelStatusArguments
+        | McpAskModelArguments
+        | McpEmbedArguments
+        | dict[str, Any]
+        | None
+    ) = None
+
+
 class GeminiGenerateContentRequest(BaseModel):
     """
     Native Gemini request translated onto the shared chat path. Unsupported settings are refused
@@ -8324,6 +8533,26 @@ class RoutingTableView(BaseModel):
         None,
         description="Every search account that answered, in the order a web search\ntries them: those `webSearchOrder` names first, in its order,\nthen the rest by the default rule (free before billed, this\nmachine's before another's). Set or not, this is the order in\neffect (docs/design/google-search-account.md, GS7).\n",
     )
+
+
+class McpMessage(BaseModel):
+    """
+    One JSON-RPC 2.0 message of the Model Context Protocol. The protocol's
+    own schema governs its fields; the gateway names only the version.
+
+    """
+
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    jsonrpc: Literal['2.0']
+    id: str | int | None = None
+    method: str | None = Field(
+        None,
+        description='`initialize`, `tools/list`, `tools/call`, `ping`, or a notification.',
+    )
+    params: McpToolCallParams | None = None
+    result: McpToolCallResult | None = None
 
 
 class MessageContent1(

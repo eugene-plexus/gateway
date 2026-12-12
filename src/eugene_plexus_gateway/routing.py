@@ -301,6 +301,9 @@ class _RuntimeFacts:
     engine_load: int | None = None
     #: Row 61: the names of the LoRA adapters it declares (`Runtime.adapters`).
     adapters: tuple[str, ...] = ()
+    #: Row 79: its latest failure in the engine's own words (`Runtime.lastError`:
+    #: a spawn error, an exit, a readiness check that never passed), for `/mcp`.
+    last_error: str | None = None
 
     @property
     def key(self) -> Key:
@@ -1095,6 +1098,9 @@ class RoutingTable:
         # failed read keeps the last answer: one blip must not make every
         # local driver look remote.
         self._self_node: str | None = None
+        #: Row 79: each node's label, as the control root's node list gives it
+        #: (`PUT /v1/nodes/{name}/label`), for `/mcp`'s `model_status`.
+        self._node_labels: dict[str, str] = {}
 
     @property
     def _control_url(self) -> str | None:
@@ -1397,12 +1403,17 @@ class RoutingTable:
             )
             return previous, facts
         agents: dict[str | None, str] = {}
+        labels: dict[str, str] = {}
         for node in nodes:
             if not isinstance(node, dict):
                 continue
             name, url = node.get("name"), node.get("url")
             if isinstance(name, str) and name and isinstance(url, str) and url:
                 agents[name] = url.rstrip("/")
+            label = node.get("label")
+            if isinstance(name, str) and name and isinstance(label, str) and label.strip():
+                labels[name] = label.strip()
+        self._node_labels = labels
         listed = len(agents)
         if self._announced_unreachable is not None:
             log.info("control root at %s answers again: %d node(s)", control_url, listed)
@@ -1826,6 +1837,7 @@ class RoutingTable:
                 drain=entry["drain"] if isinstance(entry.get("drain"), dict) else None,
                 engine_load=load if isinstance(load, int) and load >= 0 else None,
                 adapters=_adapter_names(entry.get("adapters")),
+                last_error=str(entry["lastError"]) if entry.get("lastError") else None,
             )
         return facts, True
 
@@ -2990,6 +3002,14 @@ class RoutingTable:
 
     def runtimes(self) -> list[_RuntimeFacts]:
         return list(self._snapshot.runtimes.values())
+
+    def machine_label(self, node: str | None) -> str:
+        """What the console calls the machine `node` names (row 79): its label, else its
+        name, else "this machine" on a single machine with no control root. Never an
+        address."""
+        if node is None:
+            return self._node_labels.get(self._self_node or "", self._self_node or "this machine")
+        return self._node_labels.get(node, node)
 
     def runtime_node(self, node: str | None) -> str | None:
         """Resolve this node's named/local spellings to the routing snapshot's key."""
