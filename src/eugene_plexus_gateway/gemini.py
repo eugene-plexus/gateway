@@ -124,7 +124,9 @@ class QueryKeyRedaction:
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        for name in ("uvicorn.access", "httpx", "httpcore"):
+        # `httpx2` came with the MCP SDK (row 79); Starlette's test client and any
+        # client built on it log the URL there.
+        for name in ("uvicorn.access", "httpx", "httpcore", "httpx2", "httpcore2"):
             logger = logging.getLogger(name)
             if not any(isinstance(f, _QueryKeyFilter) for f in logger.filters):
                 logger.addFilter(_QueryKeyFilter())
