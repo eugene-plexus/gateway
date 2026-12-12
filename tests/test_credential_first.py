@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from fastapi import FastAPI
@@ -28,11 +29,19 @@ from tests.conftest import FakeDriverClient, FakeInstall, make_routing_table
 
 MIB = 1024 * 1024
 
-OWNER_BODY_ROUTES = [
+CANONICAL_OWNER_BODY_ROUTES = [
     ("PATCH", "/v1/config"),
     ("POST", "/v1/config/test"),
     ("POST", "/v1/runtimes/switch"),
     ("POST", "/v1/admin/drivers/probe"),
+]
+
+#: Review of gateway#23: Starlette compiles `^/v1/config$`, and `$` also matches
+#: before a trailing newline, which a client sends as `%0A` and uvicorn decodes. The
+#: router serves `/v1/config\n` as `/v1/config`, so every check must too.
+OWNER_BODY_ROUTES = [
+    *CANONICAL_OWNER_BODY_ROUTES,
+    *((method, path + "\n") for method, path in CANONICAL_OWNER_BODY_ROUTES),
 ]
 
 
@@ -59,6 +68,7 @@ def send_raw(
     size: int,
     headers: list[tuple[bytes, bytes]] | None = None,
     declare_length: bool = True,
+    root_path: str = "",
 ) -> tuple[int, Any, int]:
     """(status, JSON answer, how many times the app asked for the body)."""
     reads = 0
@@ -82,9 +92,9 @@ def send_raw(
             "http_version": "1.1",
             "method": method,
             "scheme": "http",
-            "path": path,
-            "raw_path": path.encode(),
-            "root_path": "",
+            "path": root_path + path,
+            "raw_path": quote(root_path + path).encode(),
+            "root_path": root_path,
             "query_string": b"",
             "headers": [*given, *(headers or [])],
             "client": ("testclient", 50000),
@@ -131,7 +141,7 @@ def test_a_bad_credential_is_refused_unread_with_the_dependencys_words(
     assert answer["detail"]["title"] == "Invalid token"
     assert reads == 0
     # The same words the route's own dependency gives.
-    again = client.request(method, path, headers={"Authorization": "Bearer not.a.jwt"})
+    again = client.request(method, quote(path), headers={"Authorization": "Bearer not.a.jwt"})
     assert again.status_code == 401
     assert again.json() == answer
 
@@ -188,3 +198,24 @@ def test_the_drain_still_takes_this_machines_agent(
         headers=[(b"authorization", f"Bearer {token}".encode())],
     )
     assert status != 401, answer
+
+
+@pytest.mark.parametrize(("method", "path"), OWNER_BODY_ROUTES)
+def test_a_root_path_does_not_hide_an_owner_route(
+    client: TestClient, install: FakeInstall, method: str, path: str
+) -> None:
+    """Behind a proxy that sets `root_path`, the router matches the path without it,
+    and so does the check."""
+    status, answer, reads = send_raw(client, method, path, size=MIB, root_path="/gw")
+    assert status == 401, answer
+    assert reads == 0
+    token = f"Bearer {install.session()}".encode()
+    status, answer, _ = send_raw(
+        client,
+        method,
+        path,
+        size=MIB + 1,
+        root_path="/gw",
+        headers=[(b"authorization", token)],
+    )
+    assert status == 413, answer

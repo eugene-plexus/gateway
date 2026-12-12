@@ -317,13 +317,17 @@ def test_every_body_taking_owner_route_checks_its_credential_before_its_body(
     read_first: list[str] = []
     unbounded: list[str] = []
     session = f"Bearer {install.session()}".encode()
+    # The router also serves `/v1/config\n` (`%0A`) as `/v1/config` (review of gateway#23).
+    spellings = [
+        (method, spelled) for method, path in owner_routes for spelled in (path, path + "\n")
+    ]
     with TestClient(app) as client:
-        for method, path in owner_routes:
+        for method, path in spellings:
             assert "{" not in path, f"{path}: send_raw needs a sample value for its parameter"
             status, _, reads = send_raw(client, method, path, size=MIB)
             if status != 401 or reads:
                 read_first.append(f"{method} {path} -> {status}, {reads} read(s)")
-            if path in ("/v1/admin/restart", "/v1/admin/drain"):
+            if path.rstrip("\n") in ("/v1/admin/restart", "/v1/admin/drain"):
                 continue  # an operator's call would restart or drain the gateway under test
             status, _, _ = send_raw(
                 client,
