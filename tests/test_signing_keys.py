@@ -12,6 +12,7 @@ logs one line that names the file.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from eugene_plexus_gateway import gemini_files, video_doors
+from eugene_plexus_gateway import _private_files, gemini_files, video_doors
 from eugene_plexus_gateway.settings import Settings
 
 from .test_video_doors import Director, serve, submit
@@ -123,3 +124,77 @@ def test_a_handle_from_a_replaced_key_answers_start_again(settings: Settings) ->
     assert error["param"] == "video_id"
     assert "start" in error["message"].lower(), error
     assert not director.polled
+
+
+# --------------------------------------------------------------------------- #
+# Review of gateway#22: a key that cannot be read now is not a bad key
+# --------------------------------------------------------------------------- #
+
+
+def _unreadable(monkeypatch: pytest.MonkeyPatch, path: Path, error: OSError) -> None:
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self == path:
+            raise error
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.EMFILE, "Too many open files"),
+        PermissionError(errno.EACCES, "The process cannot access the file"),
+    ],
+)
+def test_a_good_key_that_cannot_be_read_now_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    """One failed read (EMFILE, a share-none open on Windows) must not replace a
+    good key: every handle of a billed video would become unfetchable."""
+    path = tmp_path / "video-handles.key"
+    handle = video_doors.Handles(path).issue(PAYLOAD)
+    before = path.read_bytes()
+    _unreadable(monkeypatch, path, error)
+    with pytest.raises(OSError):
+        video_doors.Handles(path).read(handle)
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert video_doors.Handles(path).read(handle) == PAYLOAD
+
+
+def test_a_replacement_that_fails_does_not_say_it_made_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "video-handles.key"
+    path.write_bytes(b"")
+
+    def refused(*_: object, **__: object) -> None:
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    monkeypatch.setattr(_private_files, "write_private_text", refused)
+    with caplog.at_level("WARNING"), pytest.raises(OSError):
+        video_doors.Handles(path).issue(PAYLOAD)
+    assert not any("made a new one" in r.getMessage() for r in caplog.records), caplog.text
+    assert path.read_bytes() == b""
+
+
+def test_a_video_key_that_cannot_be_read_is_a_503_naming_it_before_the_job_is_made(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The handle is the only record of a billed job, so the key is read before the
+    backend is asked to make one; failing that, the answer names the file."""
+    path = settings.config_file.parent / "video-handles.key"
+    director = Director(name="a", model_id="grok")
+    with serve(settings, director) as client:
+        handle = submit(client).json()["id"]
+    _unreadable(monkeypatch, path, OSError(errno.EMFILE, "Too many open files"))
+    with serve(settings, director) as restarted:
+        made = submit(restarted)
+        polled = restarted.get(f"/v1/videos/{handle}")
+    for answer in (made, polled):
+        assert answer.status_code == 503, answer.text
+        assert "video-handles.key" in answer.json()["error"]["message"]
+    assert len(director.submitted) == 1

@@ -83,11 +83,21 @@ def write_private_text(path: Path, text: str, *, encoding: str = "utf-8") -> Non
 
 
 def _stored_key(path: Path) -> bytes | None:
-    """The key in `path`: exactly `KEY_BYTES` bytes, written as hex digits; else None."""
+    """The key in `path`: exactly `KEY_BYTES` bytes, written as hex digits; None when
+    there is no file or what it holds is not such a key.
+
+    Any other failure to read it (too many open files, a share-none open on Windows,
+    a permission) raises: a good key that cannot be read now is still the key, and
+    replacing it would orphan everything signed with it (review of gateway#22).
+    """
     try:
-        text = path.read_bytes().decode("ascii").strip()
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        text = data.decode("ascii").strip()
         key = bytes.fromhex(text)
-    except (OSError, ValueError):
+    except ValueError:
         return None
     return key if len(key) == KEY_BYTES and len(text) == 2 * KEY_BYTES else None
 
@@ -99,17 +109,18 @@ def signing_key(path: Path, *, lost: str) -> bytes:
     short, long, not hex, not text) is not a key: an empty key would let
     anybody sign (gateway#22). Such a file is replaced with a new key, and
     one warning names the file and says what `lost` (what was signed under
-    the old key must be started again). Raises `OSError` when the new key
-    cannot be written.
+    the old key must be started again), once the new key is written. Raises
+    `OSError` when the file cannot be read, or the new key cannot be written.
     """
     key = _stored_key(path)
     if key is not None:
         return key
-    if path.exists():
-        log.warning("%s did not hold a 32-byte key; made a new one. %s", path.name, lost)
+    replacing = path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private_text(path, secrets.token_hex(KEY_BYTES) + "\n", encoding="ascii")
     key = _stored_key(path)
     if key is None:
         raise OSError(f"{path.name} could not be written as a key")
+    if replacing:
+        log.warning("%s did not hold a 32-byte key; made a new one. %s", path.name, lost)
     return key

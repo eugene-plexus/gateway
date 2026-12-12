@@ -202,6 +202,16 @@ class Handles:
             )
         return self._key
 
+    @property
+    def file_name(self) -> str:
+        """The key file's name, for an answer that says which file failed."""
+        return self._path.name
+
+    def load(self) -> None:
+        """Read or make the key now; raises `OSError` when it cannot be read or made.
+        A job is made only after this, since its handle is the job's only record."""
+        self._secret()
+
     def issue(self, payload: dict[str, Any]) -> str:
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
         mac = hmac.new(self._secret(), body, hashlib.sha256).digest()

@@ -854,6 +854,17 @@ def _owner() -> str:
     return video_doors.owner_of(context.key_id if context is not None else None)
 
 
+def _key_unavailable(handles: video_doors.Handles, exc: OSError, then: str) -> JSONResponse:
+    """The handle key cannot be read now (review of gateway#22): a 503 that names the
+    file and the cause, never a new key, which would orphan every job made before."""
+    return _error(
+        code=503,
+        message=f"The gateway cannot read its video key file {handles.file_name} "
+        f"({exc.strerror or type(exc).__name__}). {then}",
+        error_type="service_unavailable",
+    )
+
+
 def _no_such_video(video_id: str) -> JSONResponse:
     """One answer for a forged handle, another install's, and another key's:
     telling them apart would tell a caller which jobs exist. A handle signed
@@ -938,6 +949,13 @@ async def create_video(request: Request) -> Any:
     if isinstance(client, TieredClient):
         client.authorize_attempt = admission.before_attempt
 
+    # The handle is the only record of a billed job: read its key before a job is made.
+    handles = _handles(request)
+    try:
+        handles.load()
+    except OSError as exc:
+        return _key_unavailable(handles, exc, "No job was made; try again.")
+
     rec = _Recording(metrics=_metrics(request), started=time.perf_counter())
     with collect_attempts() as tries:
 
@@ -1002,7 +1020,7 @@ async def create_video(request: Request) -> Any:
         "s": ask.seconds,
         "z": ask.size,
     }
-    handle = _handles(request).issue(payload)
+    handle = handles.issue(payload)
     body = video_doors.resource(handle, payload, job)
     body["x_eugene_plexus"] = _routing_info(client, table, ask.model, rec.started).model_dump(
         mode="json", exclude_none=True
@@ -1031,7 +1049,11 @@ async def _video_backend(
     """The handle's payload and the one driver that holds its job, or the
     answer to give instead."""
     await admission.authorize(request)
-    payload = _handles(request).read(video_id)
+    handles = _handles(request)
+    try:
+        payload = handles.read(video_id)
+    except OSError as exc:
+        return _key_unavailable(handles, exc, "Poll again; the job is not lost.")
     if payload is None or payload.get("o") != _owner():
         return _no_such_video(video_id)
     table = _routing(request)
