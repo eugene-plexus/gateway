@@ -28,6 +28,10 @@ from functools import lru_cache
 
 from starlette.routing import compile_path
 
+#: The methods whose requests may carry a body here: the credential is checked before
+#: the body is read for these (`credential_first`), and only these are bounded.
+BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
 
 @lru_cache(maxsize=512)
 def _compiled(template: str) -> re.Pattern[str]:

@@ -46,6 +46,10 @@ REFUSALS = frozenset({401, 403})
 
 _DOORS = "eugene_plexus_gateway.routes.doors."
 
+#: The Files doors' methods that hand a Gemini key to Gemini's handlers (`files_door`:
+#: list, retrieve, delete).
+_HANDED_TO_GEMINI = frozenset({"GET", "DELETE"})
+
 
 async def _dependency(request: Request) -> Response | None:
     try:
@@ -89,8 +93,9 @@ async def _gemini(request: Request) -> Response | None:
 
 
 async def _files(request: Request) -> Response | None:
-    if gemini.has_key(request.scope):
-        # The Files doors hand a request that carries a Gemini key to Gemini's handlers.
+    if request.method.upper() in _HANDED_TO_GEMINI and gemini.has_key(request.scope):
+        # The Files doors hand a request that carries a Gemini key to Gemini's handlers on
+        # their GETs and DELETE only; a POST is answered with the door's own Bearer.
         return await _gemini_files(request)
     anthropic = files_door.is_anthropic(request)
     try:

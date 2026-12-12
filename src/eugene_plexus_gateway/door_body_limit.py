@@ -15,10 +15,24 @@ from starlette.types import Receive, Scope, Send
 
 from . import door_paths
 from .body_limit import InferenceBodyLimit
+from .door_paths import BODY_METHODS
 
 
 class DoorBodyLimit(InferenceBodyLimit):
-    """`InferenceBodyLimit` over every spelling the router serves as one of its paths."""
+    """`InferenceBodyLimit` over every spelling the router serves as one of its paths, for
+    the methods that take a body only.
+
+    The credential is checked first only for those methods (`FrontDoorFirst`), so a limit
+    that read a body on any method read a GET's or a custom method's whole, unchecked: 16
+    MiB before a 405 on `/v1/chat/completions`, 36 MiB before a 401 on `GET /v1/videos`.
+    A method that takes no body is passed on unread, as `FilesBodyLimit` always did.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"].upper() not in BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
     def _template(self, path: str | None) -> str | None:
         if path is None or path in self.paths or path in self.limits:

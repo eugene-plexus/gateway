@@ -51,9 +51,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .body_limit import InferenceBodyLimit
 from .dependencies import _bearer_scheme
-
-#: The methods whose requests may carry a body.
-BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+from .door_paths import BODY_METHODS as BODY_METHODS
 
 #: A credential dependency: `(request, credentials)`, raising `HTTPException`
 #: to refuse (`require_operator`, `require_operator_or_local_agent`, ...).

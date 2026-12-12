@@ -181,3 +181,107 @@ def test_an_operators_oversize_chat_body_is_413_in_every_spelling(
             headers=[(b"authorization", token)],
         )
         assert status == 413, (path, answer)
+
+
+#: Methods that take no body here, sent with one anyway (re-review of gateway#24).
+NON_BODY_METHODS = ["GET", "HEAD", "OPTIONS", "QUERY"]
+
+
+@pytest.mark.parametrize("method", NON_BODY_METHODS)
+@pytest.mark.parametrize("suffix", ["", "\n"])
+@pytest.mark.parametrize(("size", "declare_length"), [(15 * MIB, True), (40 * MIB, False)])
+def test_a_body_on_a_method_that_takes_none_is_never_buffered(
+    app: FastAPI, client: TestClient, method: str, suffix: str, size: int, declare_length: bool
+) -> None:
+    """The early check runs only for the methods that take a body, so the body limits must
+    bound only those too: before, `GET /v1/videos` read 36 MiB with no credential, and
+    `GET /v1/chat/completions` 16 MiB before its 405. The body comes in 64 messages; at
+    most 2 may be asked for (an admission's disconnect watch reads one ahead)."""
+    paths = {_sample(route.path) for route in _walk_routes(app.routes)} - {
+        _sample(route.path)
+        for route in _walk_routes(app.routes)
+        if route.endpoint.__module__ in _NON_FRONT_DOOR_MODULES
+    }
+    assert {"/v1/chat/completions", "/v1/videos", "/v1beta/models/abc:generateContent"} <= paths
+    buffered = []
+    for path in sorted(paths):
+        status, _, reads = send_raw(
+            client, method, path + suffix, size=size, chunks=64, declare_length=declare_length
+        )
+        if reads > 2:
+            buffered.append(f"{method} {path + suffix!r} -> {status}, {reads} of 64 read")
+    assert not buffered, f"bodies buffered on a method that takes none: {buffered}"
+
+
+def test_an_authenticated_get_with_a_body_is_not_buffered(
+    app: FastAPI, client: TestClient, install: FakeInstall
+) -> None:
+    """A GET a door answers, with a valid credential and a 40 MiB body: the door reads
+    none of it, and no limit buffers it first."""
+    token = f"Bearer {install.session()}".encode()
+    gets = sorted(
+        {
+            _sample(route.path)
+            for route in _walk_routes(app.routes)
+            if route.endpoint.__module__ not in _NON_FRONT_DOOR_MODULES
+            and "GET" in (route.methods or set())
+        }
+    )
+    assert {"/v1/models", "/v1/videos", "/v1/files"} <= set(gets)
+    buffered = []
+    for path in gets:
+        status, _, reads = send_raw(
+            client,
+            "GET",
+            path,
+            size=40 * MIB,
+            chunks=64,
+            declare_length=False,
+            headers=[(b"authorization", token)],
+        )
+        if reads > 2:
+            buffered.append(f"GET {path} -> {status}, {reads} of 64 read")
+    assert not buffered, f"GET bodies buffered: {buffered}"
+
+
+@pytest.mark.parametrize(
+    ("path", "query", "goog"),
+    [
+        ("/v1/files", "", True),
+        ("/v1/files", "key=junk", False),
+        ("/v1/uploads", "", True),
+        ("/v1/uploads/upload_abc/parts", "", True),
+        ("/v1/uploads/upload_abc/complete", "", True),
+        ("/v1/uploads/upload_abc/cancel", "", True),
+    ],
+)
+def test_the_files_check_hands_over_to_gemini_only_where_the_door_does(
+    client: TestClient, install: FakeInstall, path: str, query: str, goog: bool
+) -> None:
+    """Re-review of gateway#24: the Files doors answer a POST with their own Bearer, and hand
+    a Gemini key over only on their GETs and DELETE. A valid Bearer with a junk Gemini key
+    on a POST is the door's to answer, not a 401 in Google's envelope."""
+    headers = [(b"authorization", f"Bearer {install.session()}".encode())]
+    if goog:
+        headers.append((b"x-goog-api-key", b"junk"))
+    status, answer, reads = send_raw(client, "POST", path, size=2, query=query, headers=headers)
+    assert status != 401, answer
+    assert reads, answer
+
+
+def test_a_delete_with_a_junk_gemini_key_is_refused_in_googles_words(
+    client: TestClient, install: FakeInstall
+) -> None:
+    """Where the door does hand over (DELETE), so does the check."""
+    status, answer, _ = send_raw(
+        client,
+        "DELETE",
+        "/v1/files/file-abc",
+        size=0,
+        headers=[
+            (b"authorization", f"Bearer {install.session()}".encode()),
+            (b"x-goog-api-key", b"junk"),
+        ],
+    )
+    assert status == 401, answer
+    assert answer["error"]["status"] == "UNAUTHENTICATED"
