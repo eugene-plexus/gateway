@@ -751,7 +751,12 @@ class FilesBodyLimit:
             # did not sign is "not found" before a byte of the body is read.
             from . import gemini_files
 
-            if not gemini_files.signed_address(scope):
+            try:
+                signed = gemini_files.signed_address(scope)
+            except OSError as exc:
+                await gemini_files.chunk_refusal(scope["app"], exc)(scope, receive, send)
+                return
+            if not signed:
                 await gemini.error_response(404, "The upload was not found; start it again.")(
                     scope, receive, send
                 )

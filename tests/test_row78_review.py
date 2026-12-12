@@ -600,3 +600,74 @@ def test_a_store_that_completes_without_a_file_is_a_404_gone_too(setup, gstore) 
         answer = c.post(path, headers={"x-goog-upload-command": "upload, finalize"}, content=b"abc")
         assert answer.status_code == 404, answer.text
         assert "gone" in answer.json()["error"]["message"].lower()
+
+
+# --------------------------------------------------------------------------- #
+# Re-review of gateway#22: a Gemini upload key that cannot be read now
+# --------------------------------------------------------------------------- #
+
+
+def _key_unreadable(app, monkeypatch) -> str:
+    """The key file held share-none after a restart: every read fails (EMFILE here)."""
+    import errno
+    from pathlib import Path
+
+    from eugene_plexus_gateway import gemini_files
+
+    addresses = gemini_files.addresses_of(app)
+    keyfile = addresses._path
+    addresses._key = None
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self == keyfile:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    return keyfile.name
+
+
+def _says_key_unavailable(answer, name: str) -> None:
+    assert answer.status_code == 503, answer.text
+    error = answer.json()["error"]
+    assert error["status"] == "UNAVAILABLE", error
+    assert name in error["message"], error
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_a_chunk_when_the_upload_key_cannot_be_read_is_a_503_naming_it(
+    setup, gstore, monkeypatch, real, tmp_path
+) -> None:
+    from eugene_plexus_gateway import gemini_files
+
+    app, *_ = setup
+    key = _key(setup)
+    forged = gemini_files.UploadAddresses(tmp_path / "other.key").issue(
+        "upload_" + "a" * 24, "key:k"
+    )
+    with TestClient(app) as c:
+        path = _start(c, key) if real else f"/upload/v1/files?upload_id={forged}"
+        name = _key_unreadable(app, monkeypatch)
+        answer = c.post(path, headers={"x-goog-upload-command": "upload, finalize"}, content=b"a")
+        _says_key_unavailable(answer, name)
+
+
+def test_a_start_when_the_upload_key_cannot_be_read_opens_no_upload(
+    setup, gstore, monkeypatch
+) -> None:
+    app, *_ = setup
+    key = _key(setup)
+    with TestClient(app) as c:
+        _start(c, key)
+        before = len(gstore.uploads)
+        name = _key_unreadable(app, monkeypatch)
+        answer = c.post(
+            "/upload/v1/files",
+            headers={**key, **START, "x-goog-upload-header-content-length": "3"},
+            json={"file": {}},
+        )
+        _says_key_unavailable(answer, name)
+        assert len(gstore.uploads) == before
+        monkeypatch.undo()
+        assert app.state.gemini_upload_addresses._path.read_bytes()  # the key is still there

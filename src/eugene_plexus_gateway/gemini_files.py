@@ -336,6 +336,20 @@ class UploadAddresses:
             self._key = signing_key(self._path, lost="Uploads begun before must be started again.")
         return self._key
 
+    def load(self) -> None:
+        """Read or make the key now; `OSError` when it cannot be read or made. A start reads
+        it before the store opens an upload, so a key it cannot read leaves no orphan."""
+        self._secret()
+
+    def unavailable(self, exc: OSError, then: str) -> DoorRefusal:
+        """The key cannot be read now (a share-none open, too many open files): a 503 that
+        names the file and the cause, never a new key, which would orphan every upload."""
+        return DoorRefusal(
+            503,
+            f"The gateway cannot read its upload key file {self._path.name} "
+            f"({exc.strerror or type(exc).__name__}). {then}",
+        )
+
     def _mac(self, signed: str) -> str:
         return _b64(hmac.new(self._secret(), signed.encode("ascii"), hashlib.sha256).digest())
 
@@ -381,16 +395,30 @@ def _addresses(request: Request) -> UploadAddresses:
 
 def signed_address(scope: Mapping[str, Any]) -> bool:
     """Whether a chunk's `upload_id` is an address this gateway signed. The body limit asks
-    this before it reads a byte of a chunk, so a forged address costs the gateway nothing."""
+    this before it reads a byte of a chunk, so a forged address costs the gateway nothing.
+    Raises `OSError` when the key cannot be read (`chunk_refusal` says so)."""
     query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
     token = (query.get("upload_id") or [""])[0]
     return addresses_of(scope["app"]).read(token) is not None
 
 
+#: What follows a chunk refused because the key cannot be read: the upload is not lost.
+CHUNK_AGAIN = "Send the chunk again; the upload is not lost."
+
+
+def chunk_refusal(app: Any, exc: OSError) -> JSONResponse:
+    """A chunk's 503 when the key cannot be read, in Google's envelope (`FilesBodyLimit`)."""
+    return refusal_response(addresses_of(app).unavailable(exc, CHUNK_AGAIN))
+
+
 def _session(request: Request) -> tuple[str, str]:
     """The store upload and the owner it was opened for, from a session address this gateway
     signed; a 404, before anything else is done, for any other."""
-    found = _addresses(request).read(request.query_params.get("upload_id", ""))
+    addresses = _addresses(request)
+    try:
+        found = addresses.read(request.query_params.get("upload_id", ""))
+    except OSError as exc:
+        raise addresses.unavailable(exc, CHUNK_AGAIN) from exc
     if found is None:
         raise DoorRefusal(404, "The upload was not found; start it again.")
     return found
@@ -450,6 +478,12 @@ async def _start(request: Request, who: str) -> Response:
     if not isinstance(media, str) or not media.strip():
         media = "application/octet-stream"
     files_door.check_media(media, "mimeType")
+    addresses = _addresses(request)
+    try:
+        # The address is the upload's only handle: read its key before the store opens one.
+        addresses.load()
+    except OSError as exc:
+        raise addresses.unavailable(exc, "No upload was opened; start it again.") from exc
     try:
         upload = await files_door._store(request).call(
             "POST",
@@ -466,7 +500,7 @@ async def _start(request: Request, who: str) -> Response:
     except StoreRefusal as exc:
         raise files_door._refused(exc, kind="upload") from exc
     where = f"{origin_of(request)}/upload/{version_of(request.url.path)}/files"
-    address = _addresses(request).issue(upload["id"], who)
+    address = addresses.issue(upload["id"], who)
     url = f"{where}?upload_id={address}&upload_protocol=resumable"
     return JSONResponse(
         {},
