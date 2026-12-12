@@ -25,9 +25,9 @@ from fastapi.routing import APIRoute
 
 from eugene_plexus_gateway.admission import CLIENT_ADMISSION_PATHS
 from eugene_plexus_gateway.app import create_app
-from eugene_plexus_gateway.body_limit import InferenceBodyLimit
 from eugene_plexus_gateway.cors import FRONT_DOOR_PATHS
 from eugene_plexus_gateway.dependencies import require_authorized
+from eugene_plexus_gateway.door_body_limit import DoorBodyLimit
 from eugene_plexus_gateway.settings import Settings
 
 
@@ -112,7 +112,7 @@ def test_every_door_that_authorizes_in_its_own_body_is_under_client_admission(
 
 def _bounded(settings: Settings) -> set[str]:
     app = create_app(settings=settings)
-    limit = next(m for m in app.user_middleware if m.cls is InferenceBodyLimit)
+    limit = next(m for m in app.user_middleware if m.cls is DoorBodyLimit)
     # A door with a limit of its own (P3b's uploads) is bounded too.
     return set(limit.kwargs["paths"]) | set(limit.kwargs.get("limits") or {})
 

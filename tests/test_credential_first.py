@@ -69,16 +69,26 @@ def send_raw(
     headers: list[tuple[bytes, bytes]] | None = None,
     declare_length: bool = True,
     root_path: str = "",
+    query: str = "",
+    chunks: int = 1,
 ) -> tuple[int, Any, int]:
-    """(status, JSON answer, how many times the app asked for the body)."""
+    """(status, JSON answer, how many times the app asked for the body). The body
+    comes in `chunks` messages; once they are all given, the client is gone."""
     reads = 0
     sent: list[dict[str, Any]] = []
+    sizes = [size // chunks + (1 if i < size % chunks else 0) for i in range(chunks)]
 
     async def call() -> None:
         async def receive() -> dict[str, Any]:
             nonlocal reads
             reads += 1
-            return {"type": "http.request", "body": b"x" * size, "more_body": False}
+            if reads > chunks:
+                return {"type": "http.disconnect"}
+            return {
+                "type": "http.request",
+                "body": b"x" * sizes[reads - 1],
+                "more_body": reads < chunks,
+            }
 
         async def send(message: dict[str, Any]) -> None:
             sent.append(message)
@@ -95,7 +105,7 @@ def send_raw(
             "path": root_path + path,
             "raw_path": quote(root_path + path).encode(),
             "root_path": root_path,
-            "query_string": b"",
+            "query_string": query.encode(),
             "headers": [*given, *(headers or [])],
             "client": ("testclient", 50000),
             "server": ("testserver", 80),
@@ -107,7 +117,11 @@ def send_raw(
     client.portal.call(call)
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    return status, json.loads(body), reads
+    try:
+        answer: Any = json.loads(body)
+    except ValueError:  # a redirect, or an empty answer
+        answer = body.decode("latin-1")
+    return status, answer, reads
 
 
 def test_an_unauthenticated_1_mib_patch_is_refused_before_the_body_is_read(

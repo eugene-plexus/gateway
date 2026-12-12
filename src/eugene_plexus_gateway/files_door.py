@@ -201,22 +201,20 @@ def _credential(request: Request, anthropic: bool) -> str | None:
     return None
 
 
-async def owner_for(
+async def _claims_of(
     request: Request,
     *,
     anthropic: bool,
-    credential: str | None = None,
-    missing: str | None = None,
-) -> str:
-    """The owner this request acts for, verified; `DoorRefusal` when it cannot be.
-
-    `credential` is a key the asking door read itself (the Gemini door's `x-goog-api-key`
-    or `?key=`, row 78); `missing` is that door's words for a request with none."""
-    from .dependencies import front_door_claims, require_authorized
+    credential: str | None,
+    missing: str | None,
+) -> tuple[str, tokens.Claims] | None:
+    """The caller's credential and its verified claims, from the headers alone; None when
+    auth is off; `DoorRefusal` when there is none or it does not verify."""
+    from .dependencies import front_door_claims
 
     auth = request.app.state.auth_state
     if auth.auth_disabled:
-        return "install"
+        return None
     token = credential or _credential(request, anthropic)
     if token is None:
         raise DoorRefusal(
@@ -232,9 +230,53 @@ async def owner_for(
         claims = front_door_claims(auth, token)
     except tokens.TokenError as exc:
         raise DoorRefusal(401, f"That key was rejected: {exc}", code="invalid_api_key") from exc
+    if claims.is_session and request.headers.get("x-eugene-person-token"):
+        raise DoorRefusal(401, "A person token must accompany exactly one app key.")
+    return token, claims
+
+
+async def check_caller(
+    request: Request,
+    *,
+    anthropic: bool,
+    credential: str | None = None,
+    missing: str | None = None,
+) -> None:
+    """`owner_for`'s credential check without its admission (gateway#24): what can be
+    refused before a byte of the body is read. A client key is also checked against the
+    key policy (turned off, replaced, never registered). `DoorRefusal` when refused."""
+    from .dependencies import check_client_key
+
+    found = await _claims_of(request, anthropic=anthropic, credential=credential, missing=missing)
+    if found is None or not found[1].is_client:
+        return
+    try:
+        await check_client_key(request, found[1])
+    except HTTPException as exc:
+        detail: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
+        raise DoorRefusal(
+            exc.status_code, str(detail.get("detail") or detail.get("title") or exc.detail)
+        ) from exc
+
+
+async def owner_for(
+    request: Request,
+    *,
+    anthropic: bool,
+    credential: str | None = None,
+    missing: str | None = None,
+) -> str:
+    """The owner this request acts for, verified; `DoorRefusal` when it cannot be.
+
+    `credential` is a key the asking door read itself (the Gemini door's `x-goog-api-key`
+    or `?key=`, row 78); `missing` is that door's words for a request with none."""
+    from .dependencies import require_authorized
+
+    found = await _claims_of(request, anthropic=anthropic, credential=credential, missing=missing)
+    if found is None:
+        return "install"
+    token, claims = found
     if claims.is_session:
-        if request.headers.get("x-eugene-person-token"):
-            raise DoorRefusal(401, "A person token must accompany exactly one app key.")
         return "install"
     if claims.is_service:
         return f"component:{claims.sub}"
@@ -744,9 +786,9 @@ class FilesBodyLimit:
         if limit is None:
             await self.app(scope, receive, send)
             return
-        if path in _CHUNK_PATHS and "upload_id=" in scope.get("query_string", b"").decode(
-            "latin-1"
-        ):
+        if door_paths.matches(path, _CHUNK_PATHS) and "upload_id=" in scope.get(
+            "query_string", b""
+        ).decode("latin-1"):
             # A chunk carries no key: its address is its credential. An address this gateway
             # did not sign is "not found" before a byte of the body is read.
             from . import gemini_files

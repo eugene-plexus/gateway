@@ -403,8 +403,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # browser-based client -- the playground's direct mode among them --
     # can use the front door the way a non-browser client always could.
     # Configured live from the store; see `cors.py`.
+    from . import front_door_checks
     from .admission import ClientAdmissionMiddleware
-    from .body_limit import InferenceBodyLimit
+    from .door_body_limit import DoorBodyLimit
     from .gemini import BODY_PATHS, QueryKeyRedaction
     from .gemini_body_limit import GeminiBodyLimit
 
@@ -412,15 +413,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # answers its refusals and cuts in each door's own shape.
     app.add_middleware(DrainMiddleware)
     app.add_middleware(ClientAdmissionMiddleware)
-    app.add_middleware(FrontDoorCors)
 
     # Every body-taking door a client key can reach, not only chat: an
     # embeddings batch or a decision's state is read and parsed whole just
     # the same (the decision door reads it twice), so an unbounded one is
     # the same memory exhaustion. A new body-taking front-door route
     # belongs here.
+    # gateway#24: the vendored `InferenceBodyLimit`, matched as the router matches a
+    # path, so `/v1/chat/completions%0A` is bounded as `/v1/chat/completions` is.
     app.add_middleware(
-        InferenceBodyLimit,
+        DoorBodyLimit,
         paths=set(BODY_PATHS)
         | {
             "/v1/chat/completions",
@@ -463,6 +465,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # The files doors carry an id in their paths, which the shared limit
     # (exact paths) cannot match.
     app.add_middleware(files_door.FilesBodyLimit)
+    # gateway#24: each public door's own credential check, before the limits above
+    # read a byte of the body. Inside `QueryKeyRedaction`, which sets Gemini's
+    # `?key=` aside for it, and inside CORS, so a browser still reads the refusal
+    # (and, since this move, a 413 too).
+    app.add_middleware(
+        credential_first.FrontDoorFirst,
+        doors=credential_first.doors_for(
+            [
+                inference_routes.router,
+                web_search_routes.router,
+                files_door.router,
+                gemini_files.router,
+                gemini_caches.router,
+            ],
+            front_door_checks.check_for,
+        ),
+    )
+    app.add_middleware(FrontDoorCors)
     app.add_middleware(QueryKeyRedaction)
     # gateway#23: added last, so it runs first. An owner route's credential is
     # checked before any body byte is read, and its body is then bounded.

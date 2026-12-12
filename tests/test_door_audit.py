@@ -22,6 +22,7 @@ from eugene_plexus_gateway.app import OWNER_BODY_BYTES, create_app
 from eugene_plexus_gateway.body_limit import InferenceBodyLimit
 from eugene_plexus_gateway.credential_first import BODY_METHODS, CredentialFirst
 from eugene_plexus_gateway.dependencies import require_authorized
+from eugene_plexus_gateway.door_body_limit import DoorBodyLimit
 from eugene_plexus_gateway.gemini_body_limit import GeminiBodyLimit
 from eugene_plexus_gateway.routes import inference as inference_facade
 from eugene_plexus_gateway.settings import Settings
@@ -159,11 +160,12 @@ def test_every_body_taking_front_door_route_has_a_body_limit(settings: Settings)
     `GeminiBodyLimit`, `FilesBodyLimit`, or route-level `MAX_BODY_BYTES`."""
     app = create_app(settings=settings)
     middleware_classes = {m.cls for m in app.user_middleware}
-    assert InferenceBodyLimit in middleware_classes
+    assert DoorBodyLimit in middleware_classes
+    assert issubclass(DoorBodyLimit, InferenceBodyLimit)
     assert GeminiBodyLimit in middleware_classes
     assert files_door.FilesBodyLimit in middleware_classes
 
-    inference_limit = next(m for m in app.user_middleware if m.cls is InferenceBodyLimit)
+    inference_limit = next(m for m in app.user_middleware if m.cls is DoorBodyLimit)
     inference_bounded = set(inference_limit.kwargs["paths"]) | set(
         inference_limit.kwargs.get("limits") or {}
     )

@@ -40,8 +40,9 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.types import Scope
 
-from . import files_door, gemini, images
+from . import door_paths, files_door, gemini, images
 from ._private_files import signing_key
 from .files_door import MAX_FILE_BYTES, DoorRefusal
 from .store_client import StoreRefusal, StoreUnavailable
@@ -86,12 +87,28 @@ def refusal_response(refusal: DoorRefusal) -> JSONResponse:
     return gemini.error_response(refusal.status, refusal.message)
 
 
+#: What a Gemini files or cache request with no key is told.
+MISSING_KEY = "No credential. Send an Eugene Plexus client key as `x-goog-api-key`."
+
+
 async def owner(request: Request) -> str:
     return await files_door.owner_for(
-        request,
-        anthropic=False,
-        credential=key_of(request),
-        missing="No credential. Send an Eugene Plexus client key as `x-goog-api-key`.",
+        request, anthropic=False, credential=key_of(request), missing=MISSING_KEY
+    )
+
+
+async def check_caller(request: Request) -> None:
+    """`owner`'s credential check without admission, before the body is read (gateway#24)."""
+    await files_door.check_caller(
+        request, anthropic=False, credential=key_of(request), missing=MISSING_KEY
+    )
+
+
+def is_chunk(scope: Scope) -> bool:
+    """A chunk of a resumable upload: it carries no key, and its signed address is its
+    credential (`FilesBodyLimit` checks it before a byte is read)."""
+    return door_paths.matches(scope.get("path", ""), files_door._CHUNK_PATHS) and (
+        "upload_id=" in scope.get("query_string", b"").decode("latin-1")
     )
 
 

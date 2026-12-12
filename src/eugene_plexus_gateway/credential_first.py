@@ -1,4 +1,9 @@
-"""Check an owner route's credential before any byte of its body is read (gateway#23).
+"""Check a route's credential before any byte of its body is read (gateway#23, #24).
+
+`CredentialFirst` guards the owner routes (config, admin) and bounds their bodies;
+`FrontDoorFirst` runs each public door's own check (`front_door_checks`) before the
+body limits read a byte. What follows is the owner half; the front half is the same
+idea with each door's own check and words.
 
 FastAPI reads and parses a route's body before it runs the route's
 dependencies, and the credential check on the config and admin routes is a
@@ -31,7 +36,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +45,8 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.routing import APIRoute, APIRouter
 from starlette._utils import get_route_path
 from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import BaseRoute
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .body_limit import InferenceBodyLimit
@@ -64,17 +71,30 @@ class OwnerRoute:
     gate: Gate
 
 
+def routes_of(routes: Iterable[BaseRoute]) -> Iterator[APIRoute]:
+    """Every `APIRoute` of a router, in the order the router tries them, including those of
+    routers it includes. Every router here is mounted without a prefix, so a route's own
+    `path_regex` is the one the app matches with; a prefix would make it wrong, so it is
+    refused rather than guessed at."""
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+        elif (included := getattr(route, "original_router", None)) is not None:
+            context = getattr(route, "include_context", None)
+            if getattr(context, "prefix", "") != "":
+                raise ValueError("a router included with a prefix cannot be matched here")
+            yield from routes_of(included.routes)
+
+
 def gates_for(routers: Iterable[tuple[APIRouter, Gate]]) -> list[OwnerRoute]:
     """Every body-taking route of each router, with the dependency the router is
     mounted with. A route added to one of these routers is covered without a list
-    to remember. The routers are mounted without a prefix, so a route's own
-    `path_regex` is the one the app matches with."""
+    to remember."""
     found: list[OwnerRoute] = []
     for router, gate in routers:
-        for route in router.routes:
-            if isinstance(route, APIRoute):
-                for method in sorted((route.methods or set()) & BODY_METHODS):
-                    found.append(OwnerRoute(method, route.path, route.path_regex, gate))
+        for route in routes_of(router.routes):
+            for method in sorted((route.methods or set()) & BODY_METHODS):
+                found.append(OwnerRoute(method, route.path, route.path_regex, gate))
     return found
 
 
@@ -123,3 +143,70 @@ class CredentialFirst:
             await answer(scope, receive, send)
             return
         await self.bounded(scope, receive, send)
+
+
+#: A public door's own check: its refusal, or None to let the request on.
+Check = Callable[[Request], Awaitable[Response | None]]
+
+
+@dataclass(frozen=True)
+class DoorRoute:
+    """One body-taking method of one public door, and the door's own credential check."""
+
+    method: str
+    path: str
+    regex: re.Pattern[str]
+    check: Check
+
+
+def doors_for(
+    routers: Iterable[APIRouter], check_for: Callable[[APIRoute], Check | None]
+) -> list[DoorRoute]:
+    """Every body-taking route of the routers, in the app's order, with its door's check;
+    a route `check_for` has none for is left out (`test_front_door_credential_first.py`
+    then requires that it reads no body before it checks its caller)."""
+    found: list[DoorRoute] = []
+    for router in routers:
+        for route in routes_of(router.routes):
+            check = check_for(route)
+            if check is None:
+                continue
+            for method in sorted((route.methods or set()) & BODY_METHODS):
+                found.append(DoorRoute(method, route.path, route.path_regex, check))
+    return found
+
+
+class FrontDoorFirst:
+    """Run a public door's own credential check before the body limits read its body
+    (gateway#24), and answer its refusal in the door's own shape. The door checks
+    again, and admits, once the request reaches it."""
+
+    def __init__(self, app: ASGIApp, *, doors: Iterable[DoorRoute]) -> None:
+        self.app = app
+        self.doors = list(doors)
+
+    def check_for(self, scope: Scope) -> Check | None:
+        """The check of the door the router would serve this request at; for a body sent
+        to a door's path with another method (which the router refuses 405), that door's
+        check still, since a body limit reads by path (`POST /v1/cachedContents/`, whose
+        door takes PATCH, was read up to 1 MiB before the 405)."""
+        method = scope["method"].upper()
+        if method not in BODY_METHODS:
+            return None
+        path = get_route_path(scope)
+        for door in self.doors:
+            if door.method == method and door.regex.match(path):
+                return door.check
+        for door in self.doors:
+            if door.regex.match(path):
+                return door.check
+        return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        check = self.check_for(scope) if scope["type"] == "http" else None
+        if check is not None:
+            refused = await check(Request(scope, _unread))
+            if refused is not None:
+                await refused(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

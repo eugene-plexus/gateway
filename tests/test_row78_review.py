@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from starlette.routing import compile_path
 
 from eugene_plexus_gateway import admission, door_paths, files_door, gemini
+from eugene_plexus_gateway.cors import FRONT_DOOR_PATHS
 from tests.test_admission import setup  # noqa: F401  (the fixture)
 from tests.test_files_door import PDF, _upload, reader  # noqa: F401
 from tests.test_gemini_files import (  # noqa: F401
@@ -55,12 +56,16 @@ def _bearer(setup) -> dict[str, str]:
 # --------------------------------------------------------------------------- #
 
 TEMPLATES = sorted(
-    set(files_door.BODY_LIMITS) | set(admission.CLIENT_ADMISSION_PATHS) | set(gemini.BODY_PATHS)
+    set(files_door.BODY_LIMITS)
+    | set(admission.CLIENT_ADMISSION_PATHS)
+    | set(gemini.BODY_PATHS)
+    | set(FRONT_DOOR_PATHS)
 )
 
 
 def _probes(template: str) -> list[str]:
-    values = ["x", "x/", "/x", "x//y", "x/y/z", "", "/"]
+    # gateway#24: `%0A` arrives decoded; `$` matches before a trailing newline.
+    values = ["x", "x/", "/x", "x//y", "x/y/z", "", "/", "x\n", "\n"]
     out = [template]
     for value in values:
         out.append(
@@ -73,11 +78,15 @@ def _probes(template: str) -> list[str]:
     for path in list(out):
         out.append(path + "/")
         out.append(path.replace("/", "//", 2))
+        out.append(path + "\n")
+        out.append(path + "/\n")
+        out.append(path + "\n\n")
     return [p for p in out if "{" not in p]
 
 
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_the_matcher_agrees_with_starlette_on_trailing_and_doubled_slashes(template: str) -> None:
+    """And on a trailing newline (gateway#24)."""
     regex, _, _ = compile_path(template)
     disagreements = [
         path
