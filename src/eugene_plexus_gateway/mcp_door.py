@@ -34,6 +34,7 @@ Logs carry the tool, the status and the time, never a prompt or an answer.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -185,11 +186,41 @@ async def call_door(
             piece = message.get("body", b"")
             if piece:
                 pieces.append(piece)
-                if on_body is not None:
-                    await on_body(piece)
+                if watcher is not None and not gone.is_set():
+                    try:
+                        await watcher(piece)
+                    except Exception as exc:
+                        # Progress is a courtesy: a caller that cannot take it any more
+                        # still gets the answer, and the door is never failed by it.
+                        log.debug("mcp: progress stopped: %s", type(exc).__name__)
+                        stop_watching()
 
+    watcher = on_body
+
+    def stop_watching() -> None:
+        nonlocal watcher
+        watcher = None
+
+    # The door runs in its own task. The MCP SDK cancels the caller's task group when
+    # the caller of /mcp goes away (or its own deadline passes), and an anyio cancel
+    # scope cancels again at every await: a door awaited here directly would be
+    # cancelled inside its own cleanup, and the key's lease and the drain's count would
+    # never be given back. So the door is awaited through a shield; on cancellation it
+    # sees its caller disconnect, as a client of its own would, and ends its own way
+    # (it stops the backend, gives the lease back and records the request) out of the
+    # SDK's reach. Then the cancellation goes on.
+    door = asyncio.ensure_future(app(scope, receive, send))
     try:
-        await app(scope, receive, send)
+        try:
+            await asyncio.shield(door)
+        except asyncio.CancelledError:
+            gone.set()
+            stop_watching()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({door})
+            if not door.cancelled() and door.exception() is not None:
+                log.debug("mcp: %s %s ended with %s", method, path, type(door.exception()).__name__)
+            raise
     except Exception as exc:
         # The app answers its own failures with a 500 and then raises them on; the
         # answer it sent stands, and one it never sent is a 500 here.
@@ -257,31 +288,89 @@ def _arguments[T](model: type[T], arguments: dict[str, Any]) -> T:
     try:
         return model.model_validate(arguments)  # type: ignore[attr-defined, no-any-return]
     except ValidationError as exc:
-        first = exc.errors()[0]
-        where = ".".join(str(part) for part in first.get("loc", ())) or "arguments"
+        errors = exc.errors()
+        # A value that may be one of two shapes (`embed`'s `input`: a text or a list of
+        # texts) fails once per shape: name the failure of the shape it has, not the
+        # other shape's "should be a valid string", and never a generated class's name.
+        first = next((e for e in errors if not str(e.get("type", "")).endswith("_type")), errors[0])
+        loc = [str(p) for p in first.get("loc", ()) if not re.fullmatch(r"Mcp\w+", str(p))]
+        where = ".".join(loc) or "arguments"
         raise _refused(400, f"`{where}`: {first.get('msg', 'is not valid')}.") from None
 
 
-# An address (`scheme://...`, an IPv4 or IPv6 address with or without a port) and a
-# folder (a Windows drive, a UNC share, or an absolute POSIX path with a folder in it).
+# An address (`scheme://...`, an IPv4 or IPv6 address with or without a port, a
+# `name:port`), a secret (`key=...`, `token: ...`) and a folder (a Windows drive, a UNC
+# share, or an absolute POSIX path with a folder in it).
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>()]+", re.IGNORECASE)
-_IP = re.compile(r"\[[0-9a-f:]+\](?::\d+)?|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", re.IGNORECASE)
-_PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?<![\w.])/)(?:[^\s'\"<>|\\/]+[\\/])+([^\s'\"<>|\\/]*)")
+_IP = re.compile(
+    r"\[[0-9a-f:.%]+\](?::\d+)?"
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"
+    r"|(?<![\w:.])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}"
+    r"|(?:[0-9a-f]{1,4}:)*[0-9a-f]{0,4}::(?:[0-9a-f]{1,4}:)*[0-9a-f]{0,4})(?:%\w+)?(?![\w:])",
+    re.IGNORECASE,
+)
+_HOST_PORT = re.compile(r"(?<![\w.-])(?:[a-z0-9-]+\.)*[a-z0-9-]*[a-z][a-z0-9-]*:\d{2,5}\b", re.I)
+# A source file and its line (`ggml.c:1234`, `llama.cpp:80`) is the engine's own words.
+_SOURCE_LINE = re.compile(r"\.(?:c|cc|cpp|cu|h|hpp|m|mm|py|rs|go|metal):\d+$", re.IGNORECASE)
+_SECRET = re.compile(
+    r"\b[\w-]*(?:key|token|secret|password|passwd|auth\w*)\b\s*[=:]\s*\S+", re.IGNORECASE
+)
+_PATH = re.compile(
+    r"(?:(?<![\w])[A-Za-z]:[\\/]|\\\\|(?<![\w.])/)(?:[^\s'\"<>|\\/]+[\\/])+([^\s'\"<>|\\/]*)"
+)
+# A host name with no port, by the suffixes home and office networks use.
+_HOST = re.compile(
+    r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan|home|internal|intranet|corp|localdomain"
+    r"|arpa|ts\.net|com|net|org|io|dev|cloud)\b",
+    re.IGNORECASE,
+)
+_MARK = "\x00"
+#: What a key is told when the engine's words were all addresses and folders.
+FAILURE_ELSEWHERE = (
+    "The engine failed, and its words name addresses or folders on the machine. "
+    "Read them on the machine's page in the console."
+)
+
+
+def _host_port(match: re.Match[str]) -> str:
+    return match.group(0) if _SOURCE_LINE.search(match.group(0)) else "(an address)"
 
 
 def plain_failure(text: str | None) -> str | None:
-    """An engine's failure in its own words, with every address cut out and every path
-    cut to its last part (a file's name says what failed; its folder says nothing a key
-    may know), on one line, at most `MAX_FAILURE_CHARS`."""
+    """An engine's failure in its own words, with every address and secret cut out and
+    every path cut to its last part (a file's name says what failed; its folder says
+    nothing a key may know), on one line, at most `MAX_FAILURE_CHARS`.
+
+    What the cuts cannot read for sure (a path with a space in it, a host name, an
+    address in a form they do not know) is not passed on: the words stop before the
+    first `\\`, `/`, `name:port`, address or host name left. When nothing worth reading
+    is left, `FAILURE_ELSEWHERE` points at the console."""
     if not text:
         return None
-    out = _URL.sub("(an address)", text)
+    out = _URL.sub("(an address)", text.replace(_MARK, ""))
+    out = _SECRET.sub("(hidden)", out)
     out = _IP.sub("(an address)", out)
-    out = _PATH.sub(lambda m: m.group(1) or "(a folder)", out)
+    out = _HOST_PORT.sub(_host_port, out)
+    # Each path cut is marked where it starts: a path that goes on past a space leaves a
+    # separator behind it, and then the words stop where that path began.
+    # A file's name (`x.gguf`) is kept; a last part with no extension is a folder's.
+    out = _PATH.sub(lambda m: _MARK + (m.group(1) if "." in m.group(1) else "(a folder)"), out)
     out = " ".join(out.split())
+    left = [m.start() for m in (re.search(r"[\\/]", out), _HOST.search(out), _IP.search(out)) if m]
+    left += [m.start() for m in _HOST_PORT.finditer(out) if not _SOURCE_LINE.search(m.group(0))]
+    if left:
+        first = min(left)
+        began = out.rfind(_MARK, 0, first)
+        cut = out[:began] if began >= 0 else out[:first]
+        if began < 0:
+            cut = cut[: cut.rfind(" ")] if " " in cut else ""
+        out = cut.rstrip(" :;,(\"'")
+    out = out.replace(_MARK, "")
+    if len(re.sub(r"\((?:an address|a folder|hidden)\)|[^A-Za-z]", "", out)) < 3:
+        return FAILURE_ELSEWHERE
     if len(out) > MAX_FAILURE_CHARS:
         out = out[: MAX_FAILURE_CHARS - 1].rstrip() + "…"
-    return out or None
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -360,8 +449,13 @@ TOOLS: dict[str, types.Tool] = {
             },
             "required": ["model", "prompt"],
         },
+        # Not read-only: it spends the key's budget, and may send the words to a cloud
+        # model. Not idempotent: each call is charged. Clients ask the person first.
         annotations=types.ToolAnnotations(
-            read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
         ),
     ),
     "embed": types.Tool(
@@ -389,8 +483,13 @@ TOOLS: dict[str, types.Tool] = {
             },
             "required": ["model", "input"],
         },
+        # Not read-only: it spends the key's budget, and may send the words to a cloud
+        # model. Not idempotent: each call is charged. Clients ask the person first.
         annotations=types.ToolAnnotations(
-            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
         ),
     ),
 }
@@ -729,6 +828,13 @@ class McpDoor:
     """The MCP session manager behind `/mcp`, run for the gateway's lifetime."""
 
     def __init__(self) -> None:
+        # At DEBUG, sse-starlette logs every piece of every answer it streams: a model's
+        # words, and a person's prompt in its progress. They are not the gateway's to
+        # log, whatever level the operator chose for the rest.
+        for name in ("sse_starlette", "sse_starlette.sse"):
+            quiet = logging.getLogger(name)
+            if quiet.level < logging.INFO:
+                quiet.setLevel(logging.INFO)
         self.tools = Tools()
         self.server = make_server(self.tools)
         self.manager: StreamableHTTPSessionManager | None = None
